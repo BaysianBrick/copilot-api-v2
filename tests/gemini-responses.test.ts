@@ -69,6 +69,302 @@ const chunk = (delta: unknown, finish: string | null = null) => ({
   choices: [{ index: 0, delta, finish_reason: finish }],
 })
 
+describe("Codex asynchronous thread notifications", () => {
+  test("preserves an unsolicited thread message without fabricating a tool call", () => {
+    const output =
+      "<codex_delegation>\n<input>Keep the assigned scope.</input>\n</codex_delegation>"
+    const p = {
+      model,
+      input: [
+        { role: "user", content: "Continue the task." },
+        {
+          type: "function_call_output",
+          id: "fco_fixture_notification",
+          name: "send_message_to_thread",
+          namespace: "codex_tui",
+          output,
+        },
+      ],
+    } as unknown as ResponsesPayload
+    const before = structuredClone(p)
+    expect(responsesToGeminiChat(p).request.messages).toEqual([
+      { role: "user", content: [{ type: "text", text: "Continue the task." }] },
+      {
+        role: "user",
+        content: `Codex thread notification (codex_tui.send_message_to_thread):\n${output}`,
+      },
+    ])
+    expect(p).toEqual(before)
+  })
+
+  test("keeps a correlated thread tool result as a tool result", () => {
+    const p = {
+      model,
+      input: [
+        {
+          type: "function_call_output",
+          call_id: "call_1",
+          id: "fco_fixture",
+          namespace: "codex_tui",
+          name: "send_message_to_thread",
+          output: "Delivered.",
+        },
+      ],
+    } as unknown as ResponsesPayload
+    expect(responsesToGeminiChat(p).request.messages).toEqual([
+      { role: "tool", tool_call_id: "call_1", content: "Delivered." },
+    ])
+  })
+
+  test("still rejects ordinary missing or malformed call IDs", () => {
+    for (const item of [
+      { type: "function_call", name: "lookup", arguments: "{}" },
+      { type: "custom_tool_call", name: "patch", input: "patch" },
+      { type: "function_call_output", output: "unmatched" },
+      { type: "custom_tool_call_output", output: "unmatched" },
+      { type: "function_call_output", call_id: 42, output: "invalid" },
+      {
+        type: "function_call_output",
+        id: "fco_fixture",
+        name: "other",
+        namespace: "codex_tui",
+        output: "unknown",
+      },
+    ]) {
+      const p = { model, input: [item] } as unknown as ResponsesPayload
+      expect(() => responsesToGeminiChat(p)).toThrow("call_id")
+    }
+  })
+})
+
+describe("Gemini assistant history visibility", () => {
+  test("sends prior assistant text as a string without losing parts or changing user images", () => {
+    const p = {
+      model,
+      input: [
+        { role: "user", content: "Choose a test code." },
+        {
+          role: "assistant",
+          content: [
+            { type: "output_text", text: "The code is HISTORY_82731." },
+            { type: "input_text", text: "Keep this exact code." },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            { type: "input_text", text: "What code did you choose?" },
+            { type: "input_image", image_url: "data:image/png;base64,AA==" },
+          ],
+        },
+      ],
+    } as unknown as ResponsesPayload
+    const before = structuredClone(p)
+    const { request } = responsesToGeminiChat(p)
+    expect(request.messages[1]).toEqual({
+      role: "assistant",
+      content: "The code is HISTORY_82731.\nKeep this exact code.",
+    })
+    expect(request.messages[2].content).toEqual([
+      { type: "text", text: "What code did you choose?" },
+      { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
+    ])
+    expect(p).toEqual(before)
+  })
+
+  test("replays a completed Gemini response as visible assistant text", () => {
+    const response = geminiChatToResponse(chat(), new Map())
+    const p = {
+      model,
+      input: [
+        { role: "user", content: "Say OK." },
+        ...response.output,
+        { role: "user", content: "What did you just say?" },
+      ],
+    } as unknown as ResponsesPayload
+    expect(responsesToGeminiChat(p).request.messages[1].content).toBe("OK")
+  })
+})
+
+describe("Gemini tool declaration updates", () => {
+  test("deduplicates historical tools and uses the current definition", () => {
+    const older = { ...definition, name: "exec_command" }
+    const latest = {
+      ...older,
+      description: "Current command tool.",
+      parameters: { type: "object", properties: { cmd: { type: "string" } } },
+    }
+    const namespace = (tool: typeof older | typeof latest) => ({
+      type: "namespace",
+      name: "functions",
+      tools: [tool],
+    })
+    const p = {
+      model,
+      tools: [namespace(latest)],
+      input: [
+        { type: "additional_tools", tools: [namespace(older)] },
+        { type: "additional_tools", tools: [namespace(older)] },
+        { role: "user", content: "Use the current tool." },
+      ],
+    } as unknown as ResponsesPayload
+    const before = structuredClone(p)
+    const { request, identities } = responsesToGeminiChat(p)
+    expect(request.tools).toEqual([
+      {
+        type: "function",
+        function: {
+          name: "functions__exec_command",
+          description: latest.description,
+          parameters: latest.parameters,
+        },
+      },
+    ])
+    expect(identities.size).toBe(1)
+    expect(p).toEqual(before)
+    const historyOnly = { ...p, tools: undefined }
+    expect(responsesToGeminiChat(historyOnly).request.tools).toHaveLength(1)
+  })
+
+  test("rejects flattened-name collisions between distinct tool identities", () => {
+    const p = {
+      model,
+      input: [{ type: "namespace", name: "functions", tools: [definition] }],
+      tools: [{ ...definition, name: "functions__lookup" }],
+    } as unknown as ResponsesPayload
+    expect(() => responsesToGeminiChat(p)).toThrow("duplicate Gemini tool name")
+    const changedType = {
+      model,
+      input: [{ type: "namespace", name: "functions", tools: [definition] }],
+      tools: [
+        {
+          type: "namespace",
+          name: "functions",
+          tools: [
+            {
+              type: "custom",
+              name: "lookup",
+            },
+          ],
+        },
+      ],
+    } as unknown as ResponsesPayload
+    expect(() => responsesToGeminiChat(changedType)).toThrow(
+      "duplicate Gemini tool name",
+    )
+  })
+})
+
+describe("Gemini cross-model history", () => {
+  test("continues cross-model history without forwarding encrypted reasoning or mutating input", () => {
+    const p = {
+      model,
+      instructions: "Preserve the task constraints.",
+      input: [
+        { role: "user", content: "Look up a key." },
+        {
+          type: "reasoning",
+          encrypted_content: "opaque_previous_model_reasoning",
+          summary: [{ type: "summary_text", text: "Use lookup for key a." }],
+        },
+        {
+          type: "function_call",
+          name: "lookup",
+          call_id: "call_1",
+          arguments: '{"key":"a"}',
+        },
+        { type: "function_call_output", call_id: "call_1", output: "42" },
+        { type: "reasoning", encrypted_content: "opaque_without_summary" },
+        { role: "assistant", content: "The value is 42." },
+        { role: "user", content: "Continue using that value." },
+      ],
+      tools: [definition],
+    } as unknown as ResponsesPayload
+    const before = structuredClone(p)
+    const { request } = responsesToGeminiChat(p)
+    expect(request.messages).toEqual([
+      { role: "system", content: "Preserve the task constraints." },
+      { role: "user", content: [{ type: "text", text: "Look up a key." }] },
+      {
+        role: "assistant",
+        content: "Use lookup for key a.",
+        tool_calls: [
+          {
+            id: "call_1",
+            type: "function",
+            function: { name: "lookup", arguments: '{"key":"a"}' },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "call_1", content: "42" },
+      {
+        role: "assistant",
+        content: "The value is 42.",
+      },
+      {
+        role: "user",
+        content: [{ type: "text", text: "Continue using that value." }],
+      },
+    ])
+    expect(JSON.stringify(request)).not.toContain("opaque_")
+    expect(p).toEqual(before)
+  })
+
+  test("preserves Codex tool result text blocks and rejects malformed blocks", () => {
+    for (const type of ["function_call_output", "custom_tool_call_output"]) {
+      const p = {
+        model,
+        input: [
+          {
+            type,
+            call_id: "call_1",
+            output: [
+              { type: "input_text", text: "First result." },
+              { type: "input_text", text: "Second result." },
+            ],
+          },
+        ],
+      } as unknown as ResponsesPayload
+      const before = structuredClone(p)
+      expect(responsesToGeminiChat(p).request.messages).toEqual([
+        {
+          role: "tool",
+          tool_call_id: "call_1",
+          content: [
+            { type: "text", text: "First result." },
+            { type: "text", text: "Second result." },
+          ],
+        },
+      ])
+      expect(p).toEqual(before)
+    }
+    const p = {
+      model,
+      input: [
+        {
+          type: "function_call_output",
+          call_id: "c",
+          output: [{ type: "encrypted_content", encrypted_content: "opaque" }],
+        },
+      ],
+    } as unknown as ResponsesPayload
+    expect(() => responsesToGeminiChat(p)).toThrow(HTTPError)
+  })
+
+  test("rejects malformed readable reasoning summaries", () => {
+    for (const summary of [
+      "not an array",
+      [{ type: "summary_text", text: 42 }],
+    ]) {
+      const p = {
+        model,
+        input: [{ type: "reasoning", summary }],
+      } as unknown as ResponsesPayload
+      expect(() => responsesToGeminiChat(p)).toThrow(HTTPError)
+    }
+  })
+})
+
 describe("Gemini Responses translation", () => {
   test("loads Codex additional-tools namespaces and restores replayed names", () => {
     const p = JSON.parse(`{

@@ -78,7 +78,14 @@ class ToolAdapter {
     }
     const name = text(item.name, "tool name")
     const wireName = namespace ? `${namespace}__${name}` : name
-    if (!/^[\w-]{1,64}$/.test(wireName) || this.identities.has(wireName)) {
+    const previous = this.identities.get(wireName)
+    if (
+      !/^[\w-]{1,64}$/.test(wireName)
+      || (previous
+        && (previous.name !== name
+          || previous.namespace !== namespace
+          || Boolean(previous.custom) !== (item.type === "custom")))
+    ) {
       invalid(`Invalid or duplicate Gemini tool name: ${wireName}.`)
     }
     const parameters =
@@ -96,7 +103,7 @@ class ToolAdapter {
       ...(namespace && { namespace }),
       ...(item.type === "custom" && { custom: true }),
     })
-    this.tools.push({
+    const tool: NonNullable<ChatCompletionsPayload["tools"]>[number] = {
       type: "function",
       function: {
         name: wireName,
@@ -105,7 +112,12 @@ class ToolAdapter {
         }),
         parameters,
       },
-    })
+    }
+    const index = this.tools.findIndex(
+      (existing) => existing.function.name === wireName,
+    )
+    if (index === -1) this.tools.push(tool)
+    else this.tools[index] = tool
   }
 }
 
@@ -133,6 +145,7 @@ function appendInput(
   tools: ToolAdapter,
 ): void {
   if (!isRecord(item)) invalid("Invalid Responses input item.")
+  if (appendCodexThreadNotification(item, messages)) return
   switch (item.type) {
     case "additional_tools": {
       tools.add(item.tools)
@@ -167,15 +180,12 @@ function appendInput(
       messages.push({
         role: "tool",
         tool_call_id: text(item.call_id, "call_id"),
-        content: text(item.output, "function output"),
+        content: toolOutputContent(item.output),
       })
       break
     }
     case "reasoning": {
-      if (item.encrypted_content)
-        invalid(
-          "Gemini cannot replay encrypted reasoning; start a fresh session.",
-        )
+      appendReasoningSummary(item, messages)
       break
     }
     case undefined:
@@ -189,6 +199,49 @@ function appendInput(
   }
 }
 
+function toolOutputContent(value: unknown): string | Array<ContentPart> {
+  return typeof value === "string" ? value : messageContent(value)
+}
+
+function appendCodexThreadNotification(
+  item: Record<string, unknown>,
+  messages: Array<Message>,
+): boolean {
+  if (
+    item.type !== "function_call_output"
+    || item.call_id !== undefined
+    || item.namespace !== "codex_tui"
+    || item.name !== "send_message_to_thread"
+    || typeof item.id !== "string"
+    || !item.id.startsWith("fco_")
+  )
+    return false
+  messages.push({
+    role: "user",
+    content: `Codex thread notification (codex_tui.send_message_to_thread):\n${text(item.output, "thread notification")}`,
+  })
+  return true
+}
+
+function appendReasoningSummary(
+  item: Record<string, unknown>,
+  messages: Array<Message>,
+): void {
+  if (item.encrypted_content)
+    consola.warn(
+      "Gemini history omits non-portable encrypted reasoning; readable summaries and conversation history are preserved.",
+    )
+  if (item.summary === undefined) return
+  if (!Array.isArray(item.summary)) invalid("Invalid reasoning summary.")
+  const content = item.summary.map((part: unknown): string => {
+    if (!isRecord(part) || part.type !== "summary_text")
+      invalid("Unsupported reasoning summary part.")
+    return text(part.text, "reasoning summary")
+  })
+  if (content.length > 0)
+    messages.push({ role: "assistant", content: content.join("\n") })
+}
+
 function inputMessage(item: Record<string, unknown>): Message {
   const role = item.role
   if (
@@ -199,9 +252,15 @@ function inputMessage(item: Record<string, unknown>): Message {
   ) {
     invalid(`Unsupported Gemini message role: ${String(role)}.`)
   }
+  const content = messageContent(item.content)
   return {
     role: role === "developer" ? "system" : role,
-    content: messageContent(item.content),
+    // Copilot's Gemini backend silently ignores assistant text-part arrays.
+    // Keep assistant answers as strings so previous turns remain visible.
+    content:
+      role === "assistant" && content.every((part) => part.type === "text") ?
+        content.map((part) => part.text).join("\n")
+      : content,
   }
 }
 
@@ -237,7 +296,6 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
     )
   }
   const tools = new ToolAdapter()
-  tools.add(raw.tools)
   const messages: Array<Message> = []
   if (payload.instructions)
     messages.push({ role: "system", content: payload.instructions })
@@ -247,6 +305,9 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
     : payload.input
   if (!Array.isArray(input)) invalid("Expected a string or array input.")
   for (const item of input) appendInput(item, messages, tools)
+  // Historical additional_tools may redeclare or update a tool. The current
+  // request's tools are authoritative over those older declarations.
+  tools.add(raw.tools)
   const request: ChatCompletionsPayload = {
     model: payload.model,
     messages,
