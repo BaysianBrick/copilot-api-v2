@@ -11,6 +11,7 @@ import type {
   Message,
 } from "./create-chat-completions"
 import type {
+  ResponsesInputItem,
   ResponsesOutputCustomToolCall,
   ResponsesOutputFunctionCall,
   ResponsesOutputMessage,
@@ -20,6 +21,7 @@ import type {
 } from "./create-responses"
 
 import { createViaChatCompletions } from "./create-chat-completions"
+import { adaptPlaintextAgentContent } from "./create-responses"
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -145,7 +147,7 @@ function appendInput(
   tools: ToolAdapter,
 ): void {
   if (!isRecord(item)) invalid("Invalid Responses input item.")
-  if (appendCodexThreadNotification(item, messages)) return
+  if (appendCodexNotification(item, messages)) return
   switch (item.type) {
     case "additional_tools": {
       tools.add(item.tools)
@@ -203,10 +205,14 @@ function toolOutputContent(value: unknown): string | Array<ContentPart> {
   return typeof value === "string" ? value : messageContent(value)
 }
 
-function appendCodexThreadNotification(
+function appendCodexNotification(
   item: Record<string, unknown>,
   messages: Array<Message>,
 ): boolean {
+  if (item.type === "agent_message") {
+    appendAgentMessage(item, messages)
+    return true
+  }
   if (
     item.type !== "function_call_output"
     || item.call_id !== undefined
@@ -221,6 +227,36 @@ function appendCodexThreadNotification(
     content: `Codex thread notification (codex_tui.send_message_to_thread):\n${text(item.output, "thread notification")}`,
   })
   return true
+}
+
+function appendAgentMessage(
+  item: Record<string, unknown>,
+  messages: Array<Message>,
+): void {
+  if (
+    Array.isArray(item.content)
+    && item.content.some(
+      (part: unknown) => isRecord(part) && part.type === "encrypted_content",
+    )
+  ) {
+    invalid(
+      "Gemini cannot replay opaque encrypted agent content; supply a plaintext agent message.",
+    )
+  }
+  const identity = {
+    author: text(item.author, "agent author"),
+    recipient: text(item.recipient, "agent recipient"),
+  }
+  messages.push({
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: `Codex agent message ${JSON.stringify(identity)}:`,
+      },
+      ...messageContent(item.content),
+    ],
+  })
 }
 
 function appendReasoningSummary(
@@ -304,7 +340,10 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
       [{ role: "user", content: payload.input }]
     : payload.input
   if (!Array.isArray(input)) invalid("Expected a string or array input.")
-  for (const item of input) appendInput(item, messages, tools)
+  const compatibleInput = adaptPlaintextAgentContent(
+    input as Array<ResponsesInputItem>,
+  )
+  for (const item of compatibleInput) appendInput(item, messages, tools)
   // Historical additional_tools may redeclare or update a tool. The current
   // request's tools are authoritative over those older declarations.
   tools.add(raw.tools)

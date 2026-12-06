@@ -69,6 +69,103 @@ const chunk = (delta: unknown, finish: string | null = null) => ({
   choices: [{ index: 0, delta, finish_reason: finish }],
 })
 
+describe("Codex agent message compatibility", () => {
+  test("preserves agent identity, all plaintext parts and message order without mutation", () => {
+    const p = {
+      model,
+      input: [
+        { role: "user", content: "Continue after the agent report." },
+        {
+          type: "agent_message",
+          author: "/root/worker",
+          recipient: "/root",
+          content: [
+            { type: "input_text", text: "Agent report:" },
+            {
+              type: "encrypted_content",
+              encrypted_content: "Task complete. AGENT_REPORT_4827",
+            },
+            { type: "output_text", text: "No files were changed." },
+          ],
+        },
+        { role: "user", content: "Return the report code." },
+      ],
+    } as unknown as ResponsesPayload
+    const before = structuredClone(p)
+    const { request } = responsesToGeminiChat(p)
+    expect(request.messages).toEqual([
+      {
+        role: "user",
+        content: [{ type: "text", text: "Continue after the agent report." }],
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: 'Codex agent message {"author":"/root/worker","recipient":"/root"}:',
+          },
+          { type: "text", text: "Agent report:" },
+          { type: "text", text: "Task complete. AGENT_REPORT_4827" },
+          { type: "text", text: "No files were changed." },
+        ],
+      },
+      {
+        role: "user",
+        content: [{ type: "text", text: "Return the report code." }],
+      },
+    ])
+    expect(p).toEqual(before)
+  })
+
+  test("rejects opaque agent ciphertext even when it has a readable metadata part", () => {
+    const p = {
+      model,
+      input: [
+        {
+          type: "agent_message",
+          author: "/root/worker",
+          recipient: "/root",
+          content: [
+            {
+              type: "input_text",
+              text: "Metadata only; the report is encrypted.",
+            },
+            {
+              type: "encrypted_content",
+              encrypted_content: `gAAAAA${"x".repeat(120)}`,
+            },
+          ],
+        },
+      ],
+    } as unknown as ResponsesPayload
+    const before = structuredClone(p)
+    expect(() => responsesToGeminiChat(p)).toThrow(
+      "opaque encrypted agent content",
+    )
+    expect(p).toEqual(before)
+  })
+
+  test("requires agent identity and rejects unknown content parts", () => {
+    for (const item of [
+      { type: "agent_message", recipient: "/root", content: "Missing author." },
+      {
+        type: "agent_message",
+        author: "/root/a",
+        recipient: "/root",
+        content: [{ type: "input_audio" }],
+      },
+    ]) {
+      expect(() =>
+        responsesToGeminiChat({
+          model,
+          input: [item],
+        } as unknown as ResponsesPayload),
+      ).toThrow(HTTPError)
+    }
+  })
+})
+
 describe("Codex asynchronous thread notifications", () => {
   test("preserves an unsolicited thread message without fabricating a tool call", () => {
     const output =

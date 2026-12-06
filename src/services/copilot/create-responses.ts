@@ -197,7 +197,7 @@ export function adaptResponsesPayloadForCopilot(
     : { ...normalizedPayload, input: plaintextCompatibleInput }
 }
 
-function adaptPlaintextAgentContent(
+export function adaptPlaintextAgentContent(
   input: Array<ResponsesInputItem>,
 ): Array<ResponsesInputItem> {
   const compatibleInput = input.map((item) => {
