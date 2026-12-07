@@ -123,6 +123,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   serve({
     fetch: server.fetch,
     port: options.port,
+    hostname: "127.0.0.1",
   })
 }
 

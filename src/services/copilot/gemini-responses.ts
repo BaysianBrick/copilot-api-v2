@@ -59,23 +59,36 @@ class ToolAdapter {
   identities = new Map<string, ToolIdentity>()
   tools: NonNullable<ChatCompletionsPayload["tools"]> = []
 
-  add(items: unknown, namespace?: string): void {
+  add(items: unknown, namespace?: string, namespaceDescription?: string): void {
     if (items === undefined) return
     if (!Array.isArray(items)) invalid("Expected an array of tools.")
     for (const item of items) {
       if (!isRecord(item)) invalid("Invalid tool definition.")
       if (item.type === "namespace" && namespace === undefined) {
-        this.add(item.tools, text(item.name, "namespace"))
+        this.add(
+          item.tools,
+          text(item.name, "namespace"),
+          typeof item.description === "string" ? item.description : undefined,
+        )
       } else {
-        this.addFunction(item, namespace)
+        this.addFunction(item, namespace, namespaceDescription)
       }
     }
   }
 
-  private addFunction(item: Record<string, unknown>, namespace?: string): void {
+  private addFunction(
+    item: Record<string, unknown>,
+    namespace?: string,
+    namespaceDescription?: string,
+  ): void {
     if (item.type !== "function" && item.type !== "custom") {
       invalid(
         `Gemini Responses does not support tool type ${String(item.type)}.`,
+      )
+    }
+    if (item.strict === true) {
+      invalid(
+        "Gemini Responses cannot guarantee strict tool schemas; strict:true is unsupported.",
       )
     }
     const name = text(item.name, "tool name")
@@ -100,6 +113,7 @@ class ToolAdapter {
         }
       : item.parameters
     if (!isRecord(parameters)) invalid(`Missing parameters for ${name}.`)
+    const description = toolDescription(item, namespaceDescription)
     this.identities.set(wireName, {
       name,
       ...(namespace && { namespace }),
@@ -109,9 +123,7 @@ class ToolAdapter {
       type: "function",
       function: {
         name: wireName,
-        ...(typeof item.description === "string" && {
-          description: item.description,
-        }),
+        ...(description !== undefined && { description }),
         parameters,
       },
     }
@@ -121,6 +133,17 @@ class ToolAdapter {
     if (index === -1) this.tools.push(tool)
     else this.tools[index] = tool
   }
+}
+
+function toolDescription(
+  item: Record<string, unknown>,
+  namespaceDescription?: string,
+): string | undefined {
+  const parts = [
+    namespaceDescription,
+    typeof item.description === "string" ? item.description : undefined,
+  ].filter((part): part is string => part !== undefined)
+  return parts.length > 0 ? parts.join("\n\n") : undefined
 }
 
 function messageContent(value: unknown): Array<ContentPart> {
@@ -398,25 +421,27 @@ function result(
   output: Array<OutputItem>,
   completion: { finish: string; tokens?: Tokens },
 ): ResponsesResult {
+  const hasTools = output.some((item) => item.type !== "message")
+  const finish =
+    completion.finish === "function_call" && hasTools ?
+      "tool_calls"
+    : completion.finish
   const reasons: Record<string, string> = {
     length: "max_output_tokens",
     content_filter: "content_filter",
   }
-  if (
-    !["content_filter", "length", "stop", "tool_calls"].includes(
-      completion.finish,
-    )
-  ) {
+  if (!["content_filter", "length", "stop", "tool_calls"].includes(finish)) {
     throw new Error(`Unexpected Gemini finish reason: ${completion.finish}.`)
   }
-  if (
-    completion.finish === "tool_calls"
-    && !output.some((item) => item.type !== "message")
-  ) {
+  if (finish === "tool_calls" && !hasTools) {
     throw new Error("Gemini ended with tool_calls but returned no tools.")
   }
-  const reason = reasons[completion.finish]
-  for (const item of output) item.status = reason ? "incomplete" : "completed"
+  if (finish === "stop" && !hasTools && !hasVisibleText(output)) {
+    throw new Error(
+      "Gemini returned an empty response with finish_reason stop.",
+    )
+  }
+  const reason = reasons[finish]
   return {
     ...base,
     object: "response",
@@ -425,6 +450,16 @@ function result(
     usage: normalizeUsage(completion.tokens),
     incomplete_details: reason ? { reason } : null,
   }
+}
+
+function hasVisibleText(output: Array<OutputItem>): boolean {
+  return output.some(
+    (item) =>
+      item.type === "message"
+      && item.content.some(
+        (part) => typeof part.text === "string" && part.text.trim().length > 0,
+      ),
+  )
 }
 
 function completedTool(
@@ -485,11 +520,14 @@ export function geminiChatToResponse(
       ),
     )
   }
-  return result(
+  const response = result(
     { model: chat.model, id: `resp_${randomUUID()}`, created_at: chat.created },
     output,
     { finish: choice.finish_reason, tokens: chat.usage },
   )
+  for (const item of output)
+    item.status = response.status === "incomplete" ? "incomplete" : "completed"
+  return response
 }
 
 class StreamAdapter {
@@ -650,6 +688,11 @@ class StreamAdapter {
   complete(): Array<ResponsesStreamItem> {
     if (!this.finish)
       throw new Error("Gemini stream ended without a finish reason.")
+    // Validate the terminal state before marking any tool or message complete.
+    const response = result(this.base, this.output, {
+      finish: this.finish,
+      tokens: this.tokens,
+    })
     const events: Array<ResponsesStreamItem> = []
     for (const [index, original] of this.output.entries()) {
       const item =
@@ -658,9 +701,7 @@ class StreamAdapter {
         : original
       this.output[index] = item
       item.status =
-        ["content_filter", "length"].includes(this.finish) ? "incomplete" : (
-          "completed"
-        )
+        response.status === "incomplete" ? "incomplete" : "completed"
       const fields = { output_index: index, item_id: item.id }
       if (item.type === "message") {
         events.push(
@@ -696,10 +737,6 @@ class StreamAdapter {
       }
       events.push(this.event("response.output_item.done", { ...fields, item }))
     }
-    const response = result(this.base, this.output, {
-      finish: this.finish,
-      tokens: this.tokens,
-    })
     events.push(
       this.event(
         response.status === "incomplete" ?
@@ -719,6 +756,7 @@ class StreamAdapter {
         object: "response",
         status: "failed",
         output: this.output,
+        usage: normalizeUsage(this.tokens),
         error: {
           code: "upstream_error",
           message: error instanceof Error ? error.message : String(error),
