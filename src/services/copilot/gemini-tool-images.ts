@@ -10,6 +10,20 @@ import type {
 const DEFAULT_MAX_REQUEST_BYTES = 4_500_000
 const DROPPED_IMAGE_NOTE =
   "[Earlier image omitted to stay within upstream 5 MB request size limit; re-open it if needed.]"
+const MAX_IMAGE_LABEL_CHARS = 240
+
+function isShortImageLabel(part: ContentPart | undefined): part is {
+  type: "text"
+  text: string
+} {
+  if (!part || part.type !== "text") return false
+  const trimmed = part.text.trim()
+  return (
+    trimmed.length > 0
+    && trimmed.length <= MAX_IMAGE_LABEL_CHARS
+    && !trimmed.startsWith("Script completed")
+  )
+}
 
 function splitToolContent(
   content: Message["content"],
@@ -20,13 +34,20 @@ function splitToolContent(
 } {
   if (!Array.isArray(content)) return { content, images: [] }
   const textParts: Array<ContentPart> = []
-  const imageParts: Array<ImagePart> = []
-  for (const part of content) {
-    if (part.type === "image_url") imageParts.push(part)
-    else textParts.push(part)
+  const imageEntries: Array<{ label?: string; image: ImagePart }> = []
+  for (const [index, part] of content.entries()) {
+    if (part.type === "image_url") {
+      const prev = index > 0 ? content[index - 1] : undefined
+      imageEntries.push({
+        label: isShortImageLabel(prev) ? prev.text.trim() : undefined,
+        image: part,
+      })
+    } else {
+      textParts.push(part)
+    }
   }
-  if (imageParts.length === 0) return { content, images: [] }
-  const count = imageParts.length
+  if (imageEntries.length === 0) return { content, images: [] }
+  const count = imageEntries.length
   const label = toolCallId ? `Tool ${toolCallId}` : "Tool"
   const note = `[${label} returned ${count} image(s); attached in the following user message.]`
   const nextContent: Array<ContentPart> = [
@@ -35,8 +56,11 @@ function splitToolContent(
   ]
   const liftedParts: Array<ContentPart> = [
     { type: "text", text: `Images returned by ${label}:` },
-    ...imageParts,
   ]
+  for (const entry of imageEntries) {
+    if (entry.label) liftedParts.push({ type: "text", text: entry.label })
+    liftedParts.push(entry.image)
+  }
   return { content: nextContent, images: liftedParts }
 }
 

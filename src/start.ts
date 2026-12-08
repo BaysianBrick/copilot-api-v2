@@ -6,6 +6,7 @@ import consola from "consola"
 import { serve } from "srvx"
 import invariant from "tiny-invariant"
 
+import { wrapFetchWithDecompression } from "./lib/decompress-request"
 import { configureGlobalDispatcher } from "./lib/network"
 import { ensurePaths } from "./lib/paths"
 import { initProxyFromEnv } from "./lib/proxy"
@@ -121,7 +122,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   )
 
   serve({
-    fetch: server.fetch,
+    fetch: wrapFetchWithDecompression(server.fetch),
     port: options.port,
     hostname: "127.0.0.1",
   })

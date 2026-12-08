@@ -42,16 +42,24 @@ export function normalizeGeminiUsage(
         completion_tokens: number
         total_tokens: number
         prompt_tokens_details?: { cached_tokens: number }
+        completion_tokens_details?: { reasoning_tokens?: number }
+        reasoning_tokens?: number
       }
     | undefined,
 ) {
   if (!tokens) return undefined
+  const reasoningTokens =
+    tokens.completion_tokens_details?.reasoning_tokens
+    ?? tokens.reasoning_tokens
   return {
     input_tokens: tokens.prompt_tokens,
     output_tokens: tokens.completion_tokens,
     total_tokens: tokens.total_tokens,
     ...(tokens.prompt_tokens_details && {
       input_tokens_details: tokens.prompt_tokens_details,
+    }),
+    ...(typeof reasoningTokens === "number" && {
+      output_tokens_details: { reasoning_tokens: reasoningTokens },
     }),
   }
 }

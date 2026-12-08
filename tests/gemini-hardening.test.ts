@@ -1,0 +1,245 @@
+import { describe, expect, test } from "bun:test"
+
+import type { ChatCompletionResponse } from "~/services/copilot/create-chat-completions"
+import type { ResponsesPayload } from "~/services/copilot/create-responses"
+
+import {
+  geminiChatToResponse,
+  responsesToGeminiChat,
+} from "~/services/copilot/gemini-responses"
+import { trimHistoricalImagesToBudget } from "~/services/copilot/gemini-tool-images"
+
+const model = "gemini-4-neon"
+const chat = (): ChatCompletionResponse => ({
+  id: "chat_1",
+  model,
+  object: "chat.completion",
+  created: 123,
+  choices: [
+    {
+      index: 0,
+      logprobs: null,
+      finish_reason: "stop",
+      message: { role: "assistant", content: "OK" },
+    },
+  ],
+})
+
+describe("Gemini image handling", () => {
+  test("lifts tool images with adjacent short labels into a trailing user message", () => {
+    const p = {
+      model,
+      input: [
+        { role: "user", content: "Inspect these two screenshots." },
+        {
+          type: "custom_tool_call",
+          call_id: "call_1",
+          name: "exec",
+          input: "view1",
+        },
+        {
+          type: "custom_tool_call",
+          call_id: "call_2",
+          name: "exec",
+          input: "view2",
+        },
+        {
+          type: "custom_tool_call_output",
+          call_id: "call_1",
+          output: [
+            { type: "input_text", text: "img1:" },
+            { type: "input_image", image_url: "data:image/png;base64,AAA=" },
+          ],
+        },
+        {
+          type: "custom_tool_call_output",
+          call_id: "call_2",
+          output: "plain text result",
+        },
+      ],
+    } as unknown as ResponsesPayload
+    const before = structuredClone(p)
+    const { request } = responsesToGeminiChat(p)
+    expect(request.messages).toEqual([
+      {
+        role: "user",
+        content: [{ type: "text", text: "Inspect these two screenshots." }],
+      },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "call_1",
+            type: "function",
+            function: { name: "exec", arguments: '{"input":"view1"}' },
+          },
+          {
+            id: "call_2",
+            type: "function",
+            function: { name: "exec", arguments: '{"input":"view2"}' },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: "call_1",
+        content: [
+          { type: "text", text: "img1:" },
+          {
+            type: "text",
+            text: "[Tool call_1 returned 1 image(s); attached in the following user message.]",
+          },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: "call_2",
+        content: "plain text result",
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Images returned by Tool call_1:" },
+          { type: "text", text: "img1:" },
+          {
+            type: "image_url",
+            image_url: { url: "data:image/png;base64,AAA=" },
+          },
+        ],
+      },
+    ])
+    expect(p).toEqual(before)
+  })
+
+  test("drops oldest historical images first when serialized request exceeds budget", () => {
+    const img = (ch: string, size: number) => ({
+      type: "image_url" as const,
+      image_url: { url: `data:image/png;base64,${ch.repeat(size)}` },
+    })
+    const messages = [
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "turn 1" }, img("A", 1200)],
+      },
+      { role: "assistant" as const, content: "saw 1" },
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "turn 2" }, img("B", 1200)],
+      },
+      { role: "assistant" as const, content: "saw 2" },
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "turn 3" }, img("C", 1200)],
+      },
+    ]
+    const before = structuredClone(messages)
+    const { messages: trimmed, omitted } = trimHistoricalImagesToBudget(
+      messages,
+      0,
+      2200,
+    )
+    expect(omitted).toBe(2)
+    expect(JSON.stringify(trimmed)).not.toContain("AAAA")
+    expect(JSON.stringify(trimmed)).not.toContain("BBBB")
+    expect(JSON.stringify(trimmed)).toContain("CCCC")
+    expect(JSON.stringify(trimmed)).toContain("Earlier image omitted")
+    expect(messages).toEqual(before)
+  })
+})
+
+describe("Gemini compatibility hardening", () => {
+  test("aliases over-64-char tool names deterministically and restores them on output", () => {
+    const longName =
+      "mcp__very_long_server_name__some_extremely_long_tool_function_name_123"
+    const p = {
+      model,
+      tools: [
+        {
+          type: "function",
+          name: longName,
+          parameters: { type: "object", properties: { q: { type: "string" } } },
+        },
+      ],
+      tool_choice: { type: "function", name: longName },
+      input: [
+        { role: "user", content: "call it" },
+        {
+          type: "function_call",
+          call_id: "c1",
+          name: longName,
+          arguments: '{"q":"a"}',
+        },
+        { type: "function_call_output", call_id: "c1", output: "ok" },
+      ],
+    } as unknown as ResponsesPayload
+    const { request, identities } = responsesToGeminiChat(p)
+    const wireName = request.tools?.[0].function.name ?? ""
+    expect(wireName.length).toBeLessThanOrEqual(64)
+    expect(request.tool_choice).toEqual({
+      type: "function",
+      function: { name: wireName },
+    })
+    expect(request.messages[1].tool_calls?.[0].function.name).toBe(wireName)
+    const response = chat()
+    response.choices[0].message.tool_calls = [
+      {
+        id: "c2",
+        type: "function",
+        function: { name: wireName, arguments: '{"q":"b"}' },
+      },
+    ]
+    response.choices[0].finish_reason = "tool_calls"
+    const converted = geminiChatToResponse(response, identities)
+    expect(
+      converted.output.find((item) => item.type === "function_call"),
+    ).toMatchObject({
+      name: longName,
+    })
+  })
+
+  test("strips consumed encrypted agent_message content when continuing GPT history on Gemini", () => {
+    const p = {
+      model,
+      input: [
+        { role: "user", content: "Start" },
+        {
+          type: "agent_message",
+          author: "/root/worker",
+          recipient: "/root",
+          content: [
+            { type: "input_text", text: "Worker summary" },
+            {
+              type: "encrypted_content",
+              encrypted_content: `gAAAAA${"x".repeat(120)}`,
+            },
+          ],
+        },
+        { role: "assistant", content: "Already processed worker report." },
+        { role: "user", content: "Continue on Gemini." },
+      ],
+    } as unknown as ResponsesPayload
+    const { request } = responsesToGeminiChat(p)
+    expect(JSON.stringify(request)).toContain("Worker summary")
+    expect(JSON.stringify(request)).not.toContain("gAAAAA")
+  })
+
+  test("forwards reasoning_tokens into Responses output_tokens_details", () => {
+    const response = chat()
+    response.usage = {
+      prompt_tokens: 44,
+      completion_tokens: 119,
+      total_tokens: 163,
+      prompt_tokens_details: { cached_tokens: 10 },
+      reasoning_tokens: 107,
+    }
+    const converted = geminiChatToResponse(response, new Map())
+    expect(converted.usage).toEqual({
+      input_tokens: 44,
+      output_tokens: 119,
+      total_tokens: 163,
+      input_tokens_details: { cached_tokens: 10 },
+      output_tokens_details: { reasoning_tokens: 107 },
+    })
+  })
+})

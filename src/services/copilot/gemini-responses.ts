@@ -20,9 +20,13 @@ import type {
   ResponsesStreamItem,
 } from "./create-responses"
 import type { GeminiOutputReasoning } from "./gemini-reasoning"
+import type { ToolIdentity } from "./gemini-tools"
 
 import { createViaChatCompletions } from "./create-chat-completions"
-import { adaptPlaintextAgentContent } from "./create-responses"
+import {
+  adaptPlaintextAgentContent,
+  stripConsumedAgentEncryption,
+} from "./create-responses"
 import {
   appendReasoningDelta,
   appendReasoningSummary,
@@ -46,6 +50,7 @@ import {
   fitGeminiRequestBody,
   liftToolImagesToUserMessages,
 } from "./gemini-tool-images"
+import { ToolAdapter } from "./gemini-tools"
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -65,11 +70,6 @@ function text(value: unknown, field: string): string {
   return value
 }
 
-interface ToolIdentity {
-  name: string
-  namespace?: string
-  custom?: boolean
-}
 type OutputItem =
   | ResponsesOutputMessage
   | ResponsesOutputFunctionCall
@@ -79,97 +79,6 @@ type Tokens = ChatCompletionResponse["usage"]
 type ToolDelta = NonNullable<
   ChatCompletionChunk["choices"][number]["delta"]["tool_calls"]
 >[number]
-
-class ToolAdapter {
-  identities = new Map<string, ToolIdentity>()
-  tools: NonNullable<ChatCompletionsPayload["tools"]> = []
-
-  add(items: unknown, namespace?: string, namespaceDescription?: string): void {
-    if (items === undefined) return
-    if (!Array.isArray(items)) invalid("Expected an array of tools.")
-    for (const item of items) {
-      if (!isRecord(item)) invalid("Invalid tool definition.")
-      if (item.type === "namespace" && namespace === undefined) {
-        this.add(
-          item.tools,
-          text(item.name, "namespace"),
-          typeof item.description === "string" ? item.description : undefined,
-        )
-      } else {
-        this.addFunction(item, namespace, namespaceDescription)
-      }
-    }
-  }
-
-  private addFunction(
-    item: Record<string, unknown>,
-    namespace?: string,
-    namespaceDescription?: string,
-  ): void {
-    if (item.type !== "function" && item.type !== "custom") {
-      invalid(
-        `Gemini Responses does not support tool type ${String(item.type)}.`,
-      )
-    }
-    if (item.strict === true) {
-      invalid(
-        "Gemini Responses cannot guarantee strict tool schemas; strict:true is unsupported.",
-      )
-    }
-    const name = text(item.name, "tool name")
-    const wireName = namespace ? `${namespace}__${name}` : name
-    const previous = this.identities.get(wireName)
-    if (
-      !/^[\w-]{1,64}$/.test(wireName)
-      || (previous
-        && (previous.name !== name
-          || previous.namespace !== namespace
-          || Boolean(previous.custom) !== (item.type === "custom")))
-    ) {
-      invalid(`Invalid or duplicate Gemini tool name: ${wireName}.`)
-    }
-    const parameters =
-      item.type === "custom" ?
-        {
-          type: "object",
-          properties: { input: { type: "string" } },
-          required: ["input"],
-          additionalProperties: false,
-        }
-      : item.parameters
-    if (!isRecord(parameters)) invalid(`Missing parameters for ${name}.`)
-    const description = toolDescription(item, namespaceDescription)
-    this.identities.set(wireName, {
-      name,
-      ...(namespace && { namespace }),
-      ...(item.type === "custom" && { custom: true }),
-    })
-    const tool: NonNullable<ChatCompletionsPayload["tools"]>[number] = {
-      type: "function",
-      function: {
-        name: wireName,
-        ...(description !== undefined && { description }),
-        parameters,
-      },
-    }
-    const index = this.tools.findIndex(
-      (existing) => existing.function.name === wireName,
-    )
-    if (index === -1) this.tools.push(tool)
-    else this.tools[index] = tool
-  }
-}
-
-function toolDescription(
-  item: Record<string, unknown>,
-  namespaceDescription?: string,
-): string | undefined {
-  const parts = [
-    namespaceDescription,
-    typeof item.description === "string" ? item.description : undefined,
-  ].filter((part): part is string => part !== undefined)
-  return parts.length > 0 ? parts.join("\n\n") : undefined
-}
 
 function messageContent(value: unknown): Array<ContentPart> {
   if (typeof value === "string") return [{ type: "text", text: value }]
@@ -207,22 +116,7 @@ function appendInput(
     }
     case "function_call":
     case "custom_tool_call": {
-      const name = text(item.name, "function name")
-      const qualified =
-        typeof item.namespace === "string" ? `${item.namespace}__${name}` : name
-      const call = {
-        id: text(item.call_id, "call_id"),
-        type: "function" as const,
-        function: {
-          name: qualified,
-          arguments: inputArguments(item),
-        },
-      }
-      const last = messages.at(-1)
-      if (last?.role === "assistant")
-        last.tool_calls = [...(last.tool_calls ?? []), call]
-      else
-        messages.push({ role: "assistant", content: null, tool_calls: [call] })
+      appendToolCall(item, messages, tools)
       break
     }
     case "function_call_output":
@@ -247,6 +141,31 @@ function appendInput(
       invalid(`Unsupported Gemini input type: ${String(item.type)}.`)
     }
   }
+}
+
+function appendToolCall(
+  item: Record<string, unknown>,
+  messages: Array<Message>,
+  tools: ToolAdapter,
+): void {
+  const name = text(item.name, "function name")
+  const qualified =
+    typeof item.namespace === "string" ? `${item.namespace}__${name}` : name
+  const call = {
+    id: text(item.call_id, "call_id"),
+    type: "function" as const,
+    function: {
+      name: tools.resolveWireName(qualified),
+      arguments:
+        item.type === "custom_tool_call" ?
+          JSON.stringify({ input: text(item.input, "custom input") })
+        : text(item.arguments, "arguments"),
+    },
+  }
+  const last = messages.at(-1)
+  if (last?.role === "assistant")
+    last.tool_calls = [...(last.tool_calls ?? []), call]
+  else messages.push({ role: "assistant", content: null, tool_calls: [call] })
 }
 
 function toolOutputContent(value: unknown): string | Array<ContentPart> {
@@ -329,14 +248,9 @@ function inputMessage(item: Record<string, unknown>): Message {
   }
 }
 
-function inputArguments(item: Record<string, unknown>): string {
-  return item.type === "custom_tool_call" ?
-      JSON.stringify({ input: text(item.input, "custom input") })
-    : text(item.arguments, "arguments")
-}
-
-function validateRequest(raw: unknown): Record<string, unknown> {
-  if (!isRecord(raw)) invalid("Expected a Responses request object.")
+export function responsesToGeminiChat(payload: ResponsesPayload) {
+  if (!isRecord(payload)) invalid("Expected a Responses request object.")
+  const raw = payload as Record<string, unknown>
   if (
     raw.previous_response_id
     || raw.background === true
@@ -346,11 +260,6 @@ function validateRequest(raw: unknown): Record<string, unknown> {
       "Gemini Responses requires full input history and synchronous execution.",
     )
   }
-  return raw
-}
-
-export function responsesToGeminiChat(payload: ResponsesPayload) {
-  const raw = validateRequest(payload)
   const outputFormat = adaptGeminiTextFormat(raw)
   const tools = new ToolAdapter()
   const messages: Array<Message> = []
@@ -365,8 +274,8 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
       [{ role: "user", content: payload.input }]
     : payload.input
   if (!Array.isArray(input)) invalid("Expected a string or array input.")
-  const compatibleInput = adaptPlaintextAgentContent(
-    input as Array<ResponsesInputItem>,
+  const compatibleInput = stripConsumedAgentEncryption(
+    adaptPlaintextAgentContent(input as Array<ResponsesInputItem>),
   )
   for (const item of compatibleInput) appendInput(item, messages, tools)
   // Historical additional_tools may redeclare or update a tool. The current
@@ -389,6 +298,7 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
   const adaptedToolChoice = adaptGeminiToolChoice(
     raw.tool_choice,
     tools.tools.length > 0,
+    (qualified) => tools.resolveWireName(qualified),
   )
   if (adaptedToolChoice !== undefined) request.tool_choice = adaptedToolChoice
   return {

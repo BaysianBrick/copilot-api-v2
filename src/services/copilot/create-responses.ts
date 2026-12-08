@@ -283,7 +283,7 @@ export function adaptConnectionBoundHistoryForCopilot(
     : adaptedPayload
 }
 
-function stripConsumedAgentEncryption(
+export function stripConsumedAgentEncryption(
   input: Array<ResponsesInputItem>,
 ): Array<ResponsesInputItem> {
   let laterModelOutput = false
@@ -315,9 +315,10 @@ function stripConsumedAgentEncryption(
 }
 
 function isModelOutput(item: Record<string, unknown>): boolean {
-  if (item.type === "message") {
+  if (item.type === "message" || item.type === undefined) {
     return item.role === "assistant" && !isInterAgentInstructionMessage(item)
   }
+  if (typeof item.type !== "string") return false
   return [
     "compaction",
     "context_compaction",
@@ -328,7 +329,7 @@ function isModelOutput(item: Record<string, unknown>): boolean {
     "reasoning",
     "tool_search_call",
     "web_search_call",
-  ].includes(String(item.type))
+  ].includes(item.type)
 }
 
 function isInterAgentInstructionMessage(
@@ -463,6 +464,7 @@ export interface ResponsesResult {
     output_tokens?: number
     total_tokens?: number
     input_tokens_details?: { cached_tokens?: number }
+    output_tokens_details?: { reasoning_tokens?: number }
   } | null
   copilot_usage?: CopilotUsage
 }

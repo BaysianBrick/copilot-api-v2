@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+
 import { HTTPError } from "~/lib/error"
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -52,24 +54,32 @@ export function adaptGeminiTextFormat(
   invalid(`Gemini Responses does not support text.format.type "${label}".`)
 }
 
+function adaptStringToolChoice(
+  toolChoice: string,
+  hasTools: boolean,
+): "none" | "auto" | "required" | undefined {
+  if (!hasTools) {
+    if (toolChoice === "auto" || toolChoice === "none") return undefined
+    invalid("tools are required when tool_choice is required.")
+  }
+  if (
+    toolChoice === "none"
+    || toolChoice === "auto"
+    || toolChoice === "required"
+  ) {
+    return toolChoice
+  }
+  invalid(`Unsupported Gemini tool_choice "${toolChoice}".`)
+}
+
 export function adaptGeminiToolChoice(
   toolChoice: unknown,
   hasTools: boolean,
+  resolveWireName?: (qualifiedName: string) => string,
 ): ChatToolChoice | undefined {
   if (toolChoice === undefined || toolChoice === null) return undefined
   if (typeof toolChoice === "string") {
-    if (!hasTools) {
-      if (toolChoice === "auto" || toolChoice === "none") return undefined
-      invalid("tools are required when tool_choice is required.")
-    }
-    if (
-      toolChoice === "none"
-      || toolChoice === "auto"
-      || toolChoice === "required"
-    ) {
-      return toolChoice
-    }
-    invalid(`Unsupported Gemini tool_choice "${toolChoice}".`)
+    return adaptStringToolChoice(toolChoice, hasTools)
   }
   if (!isRecord(toolChoice)) invalid("Invalid tool_choice.")
   if (!hasTools) {
@@ -79,12 +89,34 @@ export function adaptGeminiToolChoice(
   if (typeof name !== "string" || !name) invalid("Invalid tool_choice name.")
   const namespace =
     typeof toolChoice.namespace === "string" ? toolChoice.namespace : undefined
+  const qualified = namespace ? `${namespace}__${name}` : name
   return {
     type: "function",
     function: {
-      name: namespace ? `${namespace}__${name}` : name,
+      name: resolveWireName ? resolveWireName(qualified) : qualified,
     },
   }
+}
+
+const MAX_GEMINI_TOOL_NAME_LEN = 64
+
+/**
+ * Gemini / Chat Completions function names must match /^[\w-]{1,64}$/.
+ * Short valid names are preserved verbatim; overly long names (e.g. deeply
+ * namespaced MCP tools) receive a deterministic <=64-char hash alias so the
+ * adapter can bidirectionally map them without failing with HTTP 400.
+ */
+export function toGeminiWireToolName(qualifiedName: string): string {
+  if (/^[\w-]{1,64}$/.test(qualifiedName)) return qualifiedName
+  if (!/^[\w-]+$/.test(qualifiedName)) {
+    invalid(`Invalid or duplicate Gemini tool name: ${qualifiedName}.`)
+  }
+  const digest = createHash("sha256")
+    .update(qualifiedName)
+    .digest("hex")
+    .slice(0, 12)
+  const prefixLen = MAX_GEMINI_TOOL_NAME_LEN - digest.length - 2
+  return `${qualifiedName.slice(0, prefixLen)}__${digest}`
 }
 
 type ChatToolChoice =
