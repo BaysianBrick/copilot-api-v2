@@ -242,4 +242,63 @@ describe("Gemini compatibility hardening", () => {
       output_tokens_details: { reasoning_tokens: 107 },
     })
   })
+
+  test("keeps leading developer/system messages as system but maps mid-conversation ones to user to preserve Gemini prompt cache", () => {
+    const { request } = responsesToGeminiChat({
+      model,
+      instructions: "Top instructions.",
+      input: [
+        {
+          type: "message",
+          role: "developer",
+          content: [{ type: "input_text", text: "Initial developer policy." }],
+        },
+        {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Run a long command." }],
+        },
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Running." }],
+        },
+        {
+          type: "message",
+          role: "developer",
+          content: [
+            {
+              type: "input_text",
+              text: "<command_sessions>12345: running</command_sessions>",
+            },
+          ],
+        },
+        {
+          type: "message",
+          role: "system",
+          content: [
+            { type: "input_text", text: "Mid-conversation system note." },
+          ],
+        },
+        {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Check status." }],
+        },
+      ],
+    })
+    expect(request.messages.map((m) => m.role)).toEqual([
+      "system",
+      "system",
+      "user",
+      "assistant",
+      "user",
+      "user",
+      "user",
+    ])
+    expect(JSON.stringify(request.messages[4])).toContain("12345: running")
+    expect(JSON.stringify(request.messages[5])).toContain(
+      "Mid-conversation system note.",
+    )
+  })
 })

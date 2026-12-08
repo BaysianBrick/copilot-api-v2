@@ -135,7 +135,8 @@ function appendInput(
     }
     case undefined:
     case "message": {
-      messages.push(inputMessage(item))
+      const inConversation = messages.some((msg) => msg.role !== "system")
+      messages.push(inputMessage(item, inConversation))
       break
     }
     default: {
@@ -227,7 +228,10 @@ function appendAgentMessage(
   })
 }
 
-function inputMessage(item: Record<string, unknown>): Message {
+function inputMessage(
+  item: Record<string, unknown>,
+  inConversation: boolean,
+): Message {
   const role = item.role
   if (
     role !== "user"
@@ -238,8 +242,15 @@ function inputMessage(item: Record<string, unknown>): Message {
     invalid(`Unsupported Gemini message role: ${String(role)}.`)
   }
   const content = messageContent(item.content)
+  // Copilot's Gemini backend hoists all role="system" messages into the top
+  // system_instruction block. Keeping mid-conversation developer/system updates
+  // (such as Codex <command_sessions> snapshots) as role="user" preserves their
+  // chronological position and avoids invalidating the entire prompt cache.
+  let mappedRole: "user" | "assistant" | "system" =
+    role === "developer" ? "system" : role
+  if (mappedRole === "system" && inConversation) mappedRole = "user"
   return {
-    role: role === "developer" ? "system" : role,
+    role: mappedRole,
     // Copilot's Gemini backend silently ignores assistant text-part arrays.
     // Keep assistant answers as strings so previous turns remain visible.
     content:
