@@ -28,7 +28,11 @@ import {
   retryNonStreamingAtLowerEffort,
   streamWithZeroOutputRetry,
 } from "./gemini-retry"
-import { adaptGeminiTextFormat } from "./gemini-text-format"
+import {
+  adaptGeminiTextFormat,
+  adaptGeminiToolChoice,
+  unwrapJsonCodeFence,
+} from "./gemini-text-format"
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -387,27 +391,16 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
       parallel_tool_calls: payload.parallel_tool_calls,
     }),
   }
-  if (typeof payload.tool_choice === "string")
-    request.tool_choice = payload.tool_choice
-  else if (payload.tool_choice) {
-    const namespace =
-      (
-        isRecord(raw.tool_choice)
-        && typeof raw.tool_choice.namespace === "string"
-      ) ?
-        raw.tool_choice.namespace
-      : undefined
-    request.tool_choice = {
-      type: "function",
-      function: {
-        name:
-          namespace ?
-            `${namespace}__${payload.tool_choice.name}`
-          : payload.tool_choice.name,
-      },
-    }
+  const adaptedToolChoice = adaptGeminiToolChoice(
+    raw.tool_choice,
+    tools.tools.length > 0,
+  )
+  if (adaptedToolChoice !== undefined) request.tool_choice = adaptedToolChoice
+  return {
+    request,
+    identities: tools.identities,
+    expectJson: outputFormat.expectJson === true,
   }
-  return { request, identities: tools.identities }
 }
 
 function normalizeUsage(tokens: Tokens): ResponsesResult["usage"] {
@@ -496,19 +489,25 @@ function toolIdentity(
 export function geminiChatToResponse(
   chat: ChatCompletionResponse,
   identities: Map<string, ToolIdentity>,
+  expectJson = false,
 ): ResponsesResult {
   if (chat.choices.length === 0)
     throw new Error("Gemini returned no completion choice.")
   const choice = chat.choices[0]
   const output: Array<OutputItem> = []
-  if (choice.message.content)
+  if (choice.message.content) {
+    const normalizedText =
+      expectJson ?
+        unwrapJsonCodeFence(choice.message.content)
+      : choice.message.content
     output.push({
       type: "message",
       id: `msg_${randomUUID()}`,
       role: "assistant",
       status: "completed",
-      content: [{ type: "output_text", text: choice.message.content }],
+      content: [{ type: "output_text", text: normalizedText }],
     })
+  }
   for (const call of choice.message.tool_calls ?? []) {
     const identity = toolIdentity(identities, call.function.name)
     output.push(
@@ -546,9 +545,15 @@ class StreamAdapter {
   private tokens: Tokens
   private base: Pick<ResponsesResult, "id" | "model" | "created_at">
   private identities: Map<string, ToolIdentity>
+  private expectJson: boolean
 
-  constructor(model: string, identities: Map<string, ToolIdentity>) {
+  constructor(
+    model: string,
+    identities: Map<string, ToolIdentity>,
+    expectJson = false,
+  ) {
     this.identities = identities
+    this.expectJson = expectJson
     this.base = {
       model,
       id: `resp_${randomUUID()}`,
@@ -710,6 +715,9 @@ class StreamAdapter {
         response.status === "incomplete" ? "incomplete" : "completed"
       const fields = { output_index: index, item_id: item.id }
       if (item.type === "message") {
+        if (this.expectJson && typeof item.content[0]?.text === "string") {
+          item.content[0].text = unwrapJsonCodeFence(item.content[0].text)
+        }
         events.push(
           this.event("response.output_text.done", {
             ...fields,
@@ -796,18 +804,19 @@ export async function createGeminiResponses(
   payload: ResponsesPayload,
   headers?: Record<string, string>,
 ) {
-  const { request, identities } = responsesToGeminiChat(payload)
+  const { request, identities, expectJson } = responsesToGeminiChat(payload)
   const chat = await createViaChatCompletions(request, headers)
   if ("choices" in chat) {
     if (isZeroOutputErrorResponse(chat)) {
       const retryChat = await retryNonStreamingAtLowerEffort(request, headers)
-      if (retryChat) return geminiChatToResponse(retryChat, identities)
+      if (retryChat)
+        return geminiChatToResponse(retryChat, identities, expectJson)
     }
-    return geminiChatToResponse(chat, identities)
+    return geminiChatToResponse(chat, identities, expectJson)
   }
   return streamWithZeroOutputRetry(
     chat,
-    new StreamAdapter(payload.model, identities),
+    new StreamAdapter(payload.model, identities, expectJson),
     buildStreamRetry(request, headers),
   )
 }

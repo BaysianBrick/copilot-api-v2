@@ -147,6 +147,83 @@ describe("Gemini tool contracts", () => {
     } as unknown as ResponsesPayload
     expect(() => responsesToGeminiChat(badFormat)).toThrow("text.format.type")
   })
+
+  test("omits auto/none tool_choice when no tools are provided, rejects required/named", () => {
+    const autoNoTools = responsesToGeminiChat({
+      model,
+      input: "Generate a title",
+      tools: [],
+      tool_choice: "auto",
+    }).request
+    expect(autoNoTools.tools).toBeUndefined()
+    expect(autoNoTools.tool_choice).toBeUndefined()
+
+    const noneNoTools = responsesToGeminiChat({
+      model,
+      input: "Generate a title",
+      tool_choice: "none",
+    }).request
+    expect(noneNoTools.tool_choice).toBeUndefined()
+
+    expect(() =>
+      responsesToGeminiChat({
+        model,
+        input: "hi",
+        tool_choice: "required",
+      }),
+    ).toThrow("tools are required")
+
+    expect(() =>
+      responsesToGeminiChat({
+        model,
+        input: "hi",
+        tool_choice: { type: "function", name: "lookup" },
+      }),
+    ).toThrow("tools are required")
+
+    const withTools = responsesToGeminiChat({
+      model,
+      input: "hi",
+      tools: [definition],
+      tool_choice: "auto",
+    }).request
+    expect(withTools.tool_choice).toBe("auto")
+  })
+
+  test("unwraps markdown json code fences when structured JSON output is requested", () => {
+    const fenced = {
+      id: "chatcmpl_json",
+      object: "chat.completion" as const,
+      created: 1,
+      model,
+      choices: [
+        {
+          index: 0,
+          finish_reason: "stop" as const,
+          logprobs: null,
+          message: {
+            role: "assistant" as const,
+            content: '```json\n{"title":"Fix login bug"}\n```',
+          },
+        },
+      ],
+    }
+    const parsed = geminiChatToResponse(fenced, new Map(), true)
+    expect(parsed.output[0]).toMatchObject({
+      type: "message",
+      content: [{ type: "output_text", text: '{"title":"Fix login bug"}' }],
+    })
+    const plain = geminiChatToResponse(fenced, new Map(), false)
+    expect(plain.output[0]).toMatchObject({
+      type: "message",
+      content: [
+        {
+          type: "output_text",
+          text: '```json\n{"title":"Fix login bug"}\n```',
+        },
+      ],
+    })
+  })
 })
 
 describe("Gemini terminal response contracts", () => {
