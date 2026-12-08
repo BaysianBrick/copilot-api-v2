@@ -279,6 +279,18 @@ describe("Gemini reasoning summary forwarding", () => {
       text: "**Step 1**\nChecking code.",
       summary_index: 0,
     })
+    const reasoningDoneIdx = streamEvents.findIndex(
+      (e) =>
+        e.type === "response.output_item.done"
+        && (e.item as { type?: string }).type === "reasoning",
+    )
+    const messageAddedIdx = streamEvents.findIndex(
+      (e) =>
+        e.type === "response.output_item.added"
+        && (e.item as { type?: string }).type === "message",
+    )
+    expect(reasoningDoneIdx).toBeGreaterThan(-1)
+    expect(messageAddedIdx).toBeGreaterThan(reasoningDoneIdx)
     const completed = streamEvents.find((e) => e.type === "response.completed")
     const response = completed?.response as { output?: Array<unknown> }
     expect(response.output).toHaveLength(2)

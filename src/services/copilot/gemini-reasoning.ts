@@ -153,6 +153,36 @@ export function finalizeReasoningEvents(
   ]
 }
 
+export function closeReasoningItem(
+  context: {
+    state: { index: number | undefined }
+    output: Array<{ type: string; status?: string }>
+    closed: Set<number>
+    buildEvent: EventBuilder
+  },
+  status = "completed",
+): Array<ResponsesStreamItem> {
+  const index = context.state.index
+  if (index === undefined || context.closed.has(index)) return []
+  const item = context.output[index]
+  if (item.type !== "reasoning") return []
+  item.status = status
+  context.closed.add(index)
+  context.state.index = undefined
+  return [
+    ...finalizeReasoningEvents(
+      item as ResponsesOutputReasoning,
+      index,
+      context.buildEvent,
+    ),
+    context.buildEvent("response.output_item.done", {
+      output_index: index,
+      item_id: (item as ResponsesOutputReasoning).id,
+      item,
+    }),
+  ]
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
 

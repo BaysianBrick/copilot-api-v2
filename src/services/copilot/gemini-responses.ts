@@ -30,6 +30,7 @@ import {
 import {
   appendReasoningDelta,
   appendReasoningSummary,
+  closeReasoningItem,
   createReasoningOutputItem,
   finalizeReasoningEvents,
   hasVisibleGeminiText,
@@ -438,6 +439,7 @@ class StreamAdapter {
   private messageIndex: number | undefined
   private calls = new Map<number, number>()
   private customCalls = new Set<number>()
+  private closedItems = new Set<number>()
   private output: Array<OutputItem> = []
   private finish: string | null = null
   private tokens: Tokens
@@ -510,10 +512,25 @@ class StreamAdapter {
         ),
       )
     }
-    if (choice.delta.content) events.push(...this.message(choice.delta.content))
-    for (const call of choice.delta.tool_calls ?? [])
-      events.push(...this.tool(call))
+    if (choice.delta.content) {
+      events.push(
+        ...this.closeReasoning(),
+        ...this.message(choice.delta.content),
+      )
+    }
+    for (const call of choice.delta.tool_calls ?? []) {
+      events.push(...this.closeReasoning(), ...this.tool(call))
+    }
     return events
+  }
+
+  private closeReasoning(): Array<ResponsesStreamItem> {
+    return closeReasoningItem({
+      state: this.reasoningState,
+      output: this.output,
+      closed: this.closedItems,
+      buildEvent: (type, fields) => this.event(type, fields),
+    })
   }
 
   private message(delta: string): Array<ResponsesStreamItem> {
@@ -618,6 +635,7 @@ class StreamAdapter {
     })
     const events: Array<ResponsesStreamItem> = []
     for (const [index, original] of this.output.entries()) {
+      if (this.closedItems.has(index)) continue
       const item =
         original.type === "function_call" ?
           completedTool(original, this.customCalls.has(index))
@@ -652,6 +670,7 @@ class StreamAdapter {
               this.event(type, evFields),
             ),
           )
+          this.closedItems.add(index)
 
           break
         }
@@ -715,10 +734,11 @@ class StreamAdapter {
     )
   }
 
-  resetAttempt(): void {
-    this.reasoningState.index = undefined
+  resetAttempt(): Array<ResponsesStreamItem> {
+    const closed = this.closeReasoning()
     this.finish = null
     this.tokens = undefined
+    return closed
   }
 }
 

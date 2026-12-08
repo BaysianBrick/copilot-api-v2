@@ -92,7 +92,7 @@ export interface RetryableStreamAdapter {
   complete: () => Array<ResponsesStreamItem>
   failed: (error: unknown) => ResponsesStreamItem
   isRetryableZeroOutputError: () => boolean
-  resetAttempt: () => void
+  resetAttempt: () => Array<ResponsesStreamItem>
 }
 
 export async function* streamWithZeroOutputRetry(
@@ -107,7 +107,7 @@ export async function* streamWithZeroOutputRetry(
       if (raw.data) yield* adapter.ingest(raw.data)
     }
     if (retryOnZeroOutputError && adapter.isRetryableZeroOutputError()) {
-      adapter.resetAttempt()
+      yield* adapter.resetAttempt()
       const retryStream = await retryOnZeroOutputError()
       for await (const raw of retryStream) {
         if (raw.data === "[DONE]") break
