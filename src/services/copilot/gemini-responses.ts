@@ -19,9 +19,16 @@ import type {
   ResponsesResult,
   ResponsesStreamItem,
 } from "./create-responses"
+import type { GeminiOutputReasoning } from "./gemini-reasoning"
 
 import { createViaChatCompletions } from "./create-chat-completions"
 import { adaptPlaintextAgentContent } from "./create-responses"
+import {
+  appendReasoningDelta,
+  appendReasoningSummary,
+  createReasoningOutputItem,
+  finalizeReasoningEvents,
+} from "./gemini-reasoning"
 import {
   buildStreamRetry,
   isZeroOutputErrorResponse,
@@ -60,6 +67,7 @@ interface ToolIdentity {
 type OutputItem =
   | ResponsesOutputMessage
   | ResponsesOutputFunctionCall
+  | GeminiOutputReasoning
   | ResponsesOutputCustomToolCall
 type Tokens = ChatCompletionResponse["usage"]
 type ToolDelta = NonNullable<
@@ -293,25 +301,6 @@ function appendAgentMessage(
   })
 }
 
-function appendReasoningSummary(
-  item: Record<string, unknown>,
-  messages: Array<Message>,
-): void {
-  if (item.encrypted_content)
-    consola.warn(
-      "Gemini history omits non-portable encrypted reasoning; readable summaries and conversation history are preserved.",
-    )
-  if (item.summary === undefined) return
-  if (!Array.isArray(item.summary)) invalid("Invalid reasoning summary.")
-  const content = item.summary.map((part: unknown): string => {
-    if (!isRecord(part) || part.type !== "summary_text")
-      invalid("Unsupported reasoning summary part.")
-    return text(part.text, "reasoning summary")
-  })
-  if (content.length > 0)
-    messages.push({ role: "assistant", content: content.join("\n") })
-}
-
 function inputMessage(item: Record<string, unknown>): Message {
   const role = item.role
   if (
@@ -420,7 +409,9 @@ function result(
   output: Array<OutputItem>,
   completion: { finish: string; tokens?: Tokens },
 ): ResponsesResult {
-  const hasTools = output.some((item) => item.type !== "message")
+  const hasTools = output.some(
+    (item) => item.type === "function_call" || item.type === "custom_tool_call",
+  )
   const finish =
     completion.finish === "function_call" && hasTools ?
       "tool_calls"
@@ -495,6 +486,9 @@ export function geminiChatToResponse(
     throw new Error("Gemini returned no completion choice.")
   const choice = chat.choices[0]
   const output: Array<OutputItem> = []
+  if (choice.message.reasoning_text) {
+    output.push(createReasoningOutputItem(choice.message.reasoning_text))
+  }
   if (choice.message.content) {
     const normalizedText =
       expectJson ?
@@ -537,6 +531,7 @@ export function geminiChatToResponse(
 
 class StreamAdapter {
   private sequence = 0
+  private reasoningState: { index: number | undefined } = { index: undefined }
   private messageIndex: number | undefined
   private calls = new Map<number, number>()
   private customCalls = new Set<number>()
@@ -598,6 +593,18 @@ class StreamAdapter {
     const choice = chunk.choices[0]
     if (choice.finish_reason) this.finish = choice.finish_reason
     const events: Array<ResponsesStreamItem> = []
+    if (choice.delta.reasoning_text) {
+      events.push(
+        ...appendReasoningDelta(
+          {
+            state: this.reasoningState,
+            output: this.output,
+            buildEvent: (type, fields) => this.event(type, fields),
+          },
+          choice.delta.reasoning_text,
+        ),
+      )
+    }
     if (choice.delta.content) events.push(...this.message(choice.delta.content))
     for (const call of choice.delta.tool_calls ?? [])
       events.push(...this.tool(call))
@@ -714,40 +721,57 @@ class StreamAdapter {
       item.status =
         response.status === "incomplete" ? "incomplete" : "completed"
       const fields = { output_index: index, item_id: item.id }
-      if (item.type === "message") {
-        if (this.expectJson && typeof item.content[0]?.text === "string") {
-          item.content[0].text = unwrapJsonCodeFence(item.content[0].text)
+      switch (item.type) {
+        case "message": {
+          if (this.expectJson && typeof item.content[0]?.text === "string") {
+            item.content[0].text = unwrapJsonCodeFence(item.content[0].text)
+          }
+          events.push(
+            this.event("response.output_text.done", {
+              ...fields,
+              content_index: 0,
+              text: item.content[0].text,
+            }),
+            this.event("response.content_part.done", {
+              ...fields,
+              content_index: 0,
+              part: item.content[0],
+            }),
+          )
+
+          break
         }
-        events.push(
-          this.event("response.output_text.done", {
-            ...fields,
-            content_index: 0,
-            text: item.content[0].text,
-          }),
-          this.event("response.content_part.done", {
-            ...fields,
-            content_index: 0,
-            part: item.content[0],
-          }),
-        )
-      } else if (item.type === "function_call") {
-        events.push(
-          this.event("response.function_call_arguments.done", {
-            ...fields,
-            arguments: item.arguments,
-          }),
-        )
-      } else {
-        events.push(
-          this.event("response.custom_tool_call_input.delta", {
-            ...fields,
-            delta: item.input,
-          }),
-          this.event("response.custom_tool_call_input.done", {
-            ...fields,
-            input: item.input,
-          }),
-        )
+        case "reasoning": {
+          events.push(
+            ...finalizeReasoningEvents(item, index, (type, evFields) =>
+              this.event(type, evFields),
+            ),
+          )
+
+          break
+        }
+        case "function_call": {
+          events.push(
+            this.event("response.function_call_arguments.done", {
+              ...fields,
+              arguments: item.arguments,
+            }),
+          )
+
+          break
+        }
+        default: {
+          events.push(
+            this.event("response.custom_tool_call_input.delta", {
+              ...fields,
+              delta: item.input,
+            }),
+            this.event("response.custom_tool_call_input.done", {
+              ...fields,
+              input: item.input,
+            }),
+          )
+        }
       }
       events.push(this.event("response.output_item.done", { ...fields, item }))
     }
@@ -787,6 +811,7 @@ class StreamAdapter {
   }
 
   resetAttempt(): void {
+    this.reasoningState.index = undefined
     this.finish = null
     this.tokens = undefined
   }

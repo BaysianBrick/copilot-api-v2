@@ -1,0 +1,140 @@
+import consola from "consola"
+import { randomUUID } from "node:crypto"
+
+import { HTTPError } from "~/lib/error"
+
+import type { Message } from "./create-chat-completions"
+import type {
+  ResponsesOutputReasoning,
+  ResponsesStreamItem,
+} from "./create-responses"
+
+export interface SummaryTextPart {
+  type: "summary_text"
+  text: string
+}
+
+export type EventBuilder = (
+  type: string,
+  fields: Record<string, unknown>,
+) => ResponsesStreamItem
+
+export type GeminiOutputReasoning = ResponsesOutputReasoning & {
+  status?: string
+}
+
+export function createReasoningOutputItem(
+  text: string,
+  status = "completed",
+): GeminiOutputReasoning {
+  return {
+    type: "reasoning",
+    id: `rs_${randomUUID()}`,
+    status,
+    summary: [{ type: "summary_text", text }],
+  }
+}
+
+export function appendReasoningDelta(
+  context: {
+    state: { index: number | undefined }
+    output: Array<{ type: string; id?: string; summary?: Array<unknown> }>
+    buildEvent: EventBuilder
+  },
+  delta: string,
+): Array<ResponsesStreamItem> {
+  const { state, output, buildEvent } = context
+  const events: Array<ResponsesStreamItem> = []
+  if (state.index === undefined) {
+    state.index = output.length
+    const item = createReasoningOutputItem("", "in_progress")
+    output.push(item)
+    events.push(
+      buildEvent("response.output_item.added", {
+        output_index: state.index,
+        item,
+      }),
+      buildEvent("response.reasoning_summary_part.added", {
+        output_index: state.index,
+        item_id: item.id,
+        summary_index: 0,
+        part: { type: "summary_text", text: "" },
+      }),
+    )
+  }
+  const item = output[state.index]
+  const part = (item.summary?.[0] ?? null) as SummaryTextPart | null
+  if (item.type !== "reasoning" || !part) {
+    throw new Error("Invalid Gemini reasoning state.")
+  }
+  part.text += delta
+  events.push(
+    buildEvent("response.reasoning_summary_text.delta", {
+      output_index: state.index,
+      item_id: item.id,
+      summary_index: 0,
+      delta,
+    }),
+  )
+  return events
+}
+
+export function finalizeReasoningEvents(
+  item: ResponsesOutputReasoning,
+  outputIndex: number,
+  buildEvent: EventBuilder,
+): Array<ResponsesStreamItem> {
+  const part = (item.summary?.[0] ?? {
+    type: "summary_text",
+    text: "",
+  }) as SummaryTextPart
+  const fields = {
+    output_index: outputIndex,
+    item_id: item.id,
+    summary_index: 0,
+  }
+  return [
+    buildEvent("response.reasoning_summary_text.done", {
+      ...fields,
+      text: part.text,
+    }),
+    buildEvent("response.reasoning_summary_part.done", {
+      ...fields,
+      part,
+    }),
+  ]
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+
+function invalid(message: string): never {
+  throw new HTTPError(
+    message,
+    Response.json(
+      { error: { type: "invalid_request_error", message } },
+      { status: 400 },
+    ),
+  )
+}
+
+export function appendReasoningSummary(
+  item: Record<string, unknown>,
+  messages: Array<Message>,
+): void {
+  if (item.encrypted_content)
+    consola.warn(
+      "Gemini history omits non-portable encrypted reasoning; readable summaries and conversation history are preserved.",
+    )
+  if (item.summary === undefined) return
+  if (!Array.isArray(item.summary)) invalid("Invalid reasoning summary.")
+  const content = item.summary.map((part: unknown): string => {
+    if (!isRecord(part) || part.type !== "summary_text")
+      invalid("Unsupported reasoning summary part.")
+    if (typeof part.text !== "string")
+      invalid("Expected a string for reasoning summary.")
+    return part.text
+  })
+  if (content.length > 0)
+    messages.push({ role: "assistant", content: content.join("\n") })
+}

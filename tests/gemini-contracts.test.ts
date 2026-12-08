@@ -226,6 +226,65 @@ describe("Gemini tool contracts", () => {
   })
 })
 
+describe("Gemini reasoning summary forwarding", () => {
+  test("forwards streaming and non-streaming reasoning_text as Responses reasoning summary", async () => {
+    const nonStream = {
+      id: "chatcmpl_rs",
+      object: "chat.completion" as const,
+      created: 1,
+      model,
+      choices: [
+        {
+          index: 0,
+          finish_reason: "stop" as const,
+          logprobs: null,
+          message: {
+            role: "assistant" as const,
+            reasoning_text: "**Checking logs**\nInspecting error lines.",
+            content: "Done.",
+          },
+        },
+      ],
+    }
+    const res = geminiChatToResponse(nonStream, new Map())
+    expect(res.output[0]).toMatchObject({
+      type: "reasoning",
+      status: "completed",
+      summary: [
+        {
+          type: "summary_text",
+          text: "**Checking logs**\nInspecting error lines.",
+        },
+      ],
+    })
+    expect(res.output[1]).toMatchObject({
+      type: "message",
+      content: [{ type: "output_text", text: "Done." }],
+    })
+
+    const streamEvents = await collect([
+      chunk({ reasoning_text: "**Step 1**\n" }, null),
+      chunk({ reasoning_text: "Checking code." }, null),
+      chunk({ content: "All good." }, "stop"),
+    ])
+    const types = streamEvents.map((e) => e.type)
+    expect(types).toContain("response.reasoning_summary_part.added")
+    expect(types).toContain("response.reasoning_summary_text.delta")
+    expect(types).toContain("response.reasoning_summary_text.done")
+    expect(types).toContain("response.reasoning_summary_part.done")
+    const doneSummary = streamEvents.find(
+      (e) => e.type === "response.reasoning_summary_text.done",
+    )
+    expect(doneSummary).toMatchObject({
+      text: "**Step 1**\nChecking code.",
+      summary_index: 0,
+    })
+    const completed = streamEvents.find((e) => e.type === "response.completed")
+    const response = completed?.response as { output?: Array<unknown> }
+    expect(response.output).toHaveLength(2)
+  })
+})
+
 describe("Gemini terminal response contracts", () => {
   test("custom decoding failure does not mark the tool complete", async () => {
     const malformed = chunk(
