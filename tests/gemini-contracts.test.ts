@@ -1,9 +1,11 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 
 import type { ChatCompletionResponse } from "~/services/copilot/create-chat-completions"
 import type { ResponsesPayload } from "~/services/copilot/create-responses"
 
+import { state } from "~/lib/state"
 import {
+  createGeminiResponses,
   geminiChatStream,
   geminiChatToResponse,
   responsesToGeminiChat,
@@ -36,6 +38,15 @@ const chat = (): ChatCompletionResponse => ({
 const chunk = (delta: unknown, finish: string | null) => ({
   choices: [{ index: 0, delta, finish_reason: finish }],
 })
+const sseResponse = (chunks: Array<unknown>) =>
+  new Response(
+    `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`,
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  )
+const requestBody = (call: Array<unknown> | undefined) => {
+  const init = call?.[1] as { body?: string } | undefined
+  return JSON.parse(init?.body ?? "{}") as Record<string, unknown>
+}
 async function collect(chunks: Array<unknown>) {
   async function* stream() {
     for (const value of chunks)
@@ -200,6 +211,207 @@ describe("Gemini terminal response contracts", () => {
       expect(
         events.some((event) => event.type === "response.output_item.done"),
       ).toBe(false)
+    }
+  })
+})
+
+describe("Gemini zero-output finish_reason=error fallback retry", () => {
+  test("retries stream once at low effort when high fails with zero output and preserves sequence", async () => {
+    const savedToken = state.copilotToken
+    state.copilotToken = "fixture-token"
+    const fetchMock = spyOn(globalThis, "fetch")
+    fetchMock.mockClear()
+    try {
+      fetchMock
+        .mockResolvedValueOnce(sseResponse([chunk({}, "error")]))
+        .mockResolvedValueOnce(
+          sseResponse([
+            chunk({ content: "RECOVERED_OK" }, null),
+            chunk({}, "stop"),
+          ]),
+        )
+      const stream = (await createGeminiResponses({
+        model,
+        input: "Summarize.",
+        reasoning: { effort: "high" },
+        stream: true,
+      })) as AsyncIterable<{ data?: string }>
+      const events: Array<Record<string, unknown>> = []
+      for await (const event of stream) {
+        events.push(JSON.parse(event.data ?? "{}") as Record<string, unknown>)
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const firstBody = requestBody(fetchMock.mock.calls[0])
+      const secondBody = requestBody(fetchMock.mock.calls[1])
+      expect(firstBody.reasoning_effort).toBe("high")
+      expect(secondBody.reasoning_effort).toBe("low")
+      expect(events.map((e) => e.sequence_number)).toEqual(
+        events.map((_, i) => i),
+      )
+      expect(events.at(-1)).toMatchObject({
+        type: "response.completed",
+        response: {
+          output: [
+            {
+              type: "message",
+              content: [{ type: "output_text", text: "RECOVERED_OK" }],
+            },
+          ],
+        },
+      })
+    } finally {
+      fetchMock.mockRestore()
+      Object.assign(state, { copilotToken: savedToken })
+    }
+  })
+
+  test("does not retry after visible text or tool output has already been emitted", async () => {
+    const savedToken = state.copilotToken
+    state.copilotToken = "fixture-token"
+    const fetchMock = spyOn(globalThis, "fetch")
+    fetchMock.mockClear()
+    try {
+      fetchMock.mockResolvedValueOnce(
+        sseResponse([chunk({ content: "partial" }, null), chunk({}, "error")]),
+      )
+      const stream = (await createGeminiResponses({
+        model,
+        input: "Summarize.",
+        reasoning: { effort: "high" },
+        stream: true,
+      })) as AsyncIterable<{ data?: string }>
+      const events: Array<Record<string, unknown>> = []
+      for await (const event of stream) {
+        events.push(JSON.parse(event.data ?? "{}") as Record<string, unknown>)
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(events.at(-1)?.type).toBe("response.failed")
+    } finally {
+      fetchMock.mockRestore()
+      Object.assign(state, { copilotToken: savedToken })
+    }
+  })
+
+  test("retries trailing-tool zero-output error with a continuation user turn at same effort", async () => {
+    const savedToken = state.copilotToken
+    state.copilotToken = "fixture-token"
+    const fetchMock = spyOn(globalThis, "fetch")
+    fetchMock.mockClear()
+    try {
+      fetchMock
+        .mockResolvedValueOnce(sseResponse([chunk({}, "error")]))
+        .mockResolvedValueOnce(
+          sseResponse([
+            chunk({ content: "TOOL_CHAIN_OK" }, null),
+            chunk({}, "stop"),
+          ]),
+        )
+      const stream = (await createGeminiResponses({
+        model,
+        input: [
+          { type: "message", role: "user", content: "Check files." },
+          {
+            type: "function_call",
+            call_id: "call_1",
+            name: "lookup",
+            arguments: "{}",
+          },
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: "ok",
+          },
+        ],
+        reasoning: { effort: "high" },
+        stream: true,
+      })) as AsyncIterable<{ data?: string }>
+      const events: Array<Record<string, unknown>> = []
+      for await (const event of stream) {
+        events.push(JSON.parse(event.data ?? "{}") as Record<string, unknown>)
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const firstBody = requestBody(fetchMock.mock.calls[0])
+      const secondBody = requestBody(fetchMock.mock.calls[1])
+      const firstMessages = firstBody.messages as Array<{ role: string }>
+      const secondMessages = secondBody.messages as Array<{
+        role: string
+        content?: string
+      }>
+      expect(firstMessages.at(-1)?.role).toBe("tool")
+      expect(secondMessages.length).toBe(firstMessages.length + 1)
+      expect(secondMessages.at(-1)?.role).toBe("user")
+      expect(secondBody.reasoning_effort).toBe("high")
+      expect(events.map((e) => e.sequence_number)).toEqual(
+        events.map((_, i) => i),
+      )
+      expect(events.at(-1)).toMatchObject({
+        type: "response.completed",
+        response: {
+          output: [
+            {
+              type: "message",
+              content: [{ type: "output_text", text: "TOOL_CHAIN_OK" }],
+            },
+          ],
+        },
+      })
+    } finally {
+      fetchMock.mockRestore()
+      Object.assign(state, { copilotToken: savedToken })
+    }
+  })
+
+  test("retries non-streaming zero-output error once and stops if retry also fails", async () => {
+    const savedToken = state.copilotToken
+    state.copilotToken = "fixture-token"
+    const fetchMock = spyOn(globalThis, "fetch")
+    fetchMock.mockClear()
+    try {
+      const zeroError = {
+        ...chat(),
+        choices: [
+          {
+            index: 0,
+            logprobs: null,
+            finish_reason: "error",
+            message: { role: "assistant", content: null },
+          },
+        ],
+      }
+      fetchMock
+        .mockResolvedValueOnce(Response.json(zeroError))
+        .mockResolvedValueOnce(Response.json(chat()))
+      const recovered = await createGeminiResponses({
+        model,
+        input: "hi",
+        reasoning: { effort: "xhigh" },
+        stream: false,
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(requestBody(fetchMock.mock.calls[1]).reasoning_effort).toBe("high")
+      expect(recovered).toMatchObject({ status: "completed" })
+
+      fetchMock
+        .mockResolvedValueOnce(Response.json(zeroError))
+        .mockResolvedValueOnce(Response.json(zeroError))
+      let failed = false
+      try {
+        await createGeminiResponses({
+          model,
+          input: "hi",
+          reasoning: { effort: "high" },
+          stream: false,
+        })
+      } catch (error) {
+        failed = String(error).includes(
+          "Unexpected Gemini finish reason: error",
+        )
+      }
+      expect(failed).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(4)
+    } finally {
+      fetchMock.mockRestore()
+      Object.assign(state, { copilotToken: savedToken })
     }
   })
 })

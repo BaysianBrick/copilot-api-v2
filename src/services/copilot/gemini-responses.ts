@@ -22,6 +22,12 @@ import type {
 
 import { createViaChatCompletions } from "./create-chat-completions"
 import { adaptPlaintextAgentContent } from "./create-responses"
+import {
+  buildStreamRetry,
+  isZeroOutputErrorResponse,
+  retryNonStreamingAtLowerEffort,
+  streamWithZeroOutputRetry,
+} from "./gemini-retry"
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -764,24 +770,26 @@ class StreamAdapter {
       },
     })
   }
+
+  isRetryableZeroOutputError(): boolean {
+    return (
+      (this.finish === "error" || this.finish === null)
+      && this.output.length === 0
+    )
+  }
+
+  resetAttempt(): void {
+    this.finish = null
+    this.tokens = undefined
+  }
 }
 
-export async function* geminiChatStream(
+export function geminiChatStream(
   stream: AsyncIterable<ResponsesStreamItem>,
   model: string,
   identities: Map<string, ToolIdentity>,
 ): AsyncGenerator<ResponsesStreamItem> {
-  const adapter = new StreamAdapter(model, identities)
-  yield* adapter.start()
-  try {
-    for await (const raw of stream) {
-      if (raw.data === "[DONE]") break
-      if (raw.data) yield* adapter.ingest(raw.data)
-    }
-    yield* adapter.complete()
-  } catch (error) {
-    yield adapter.failed(error)
-  }
+  return streamWithZeroOutputRetry(stream, new StreamAdapter(model, identities))
 }
 
 export async function createGeminiResponses(
@@ -790,6 +798,16 @@ export async function createGeminiResponses(
 ) {
   const { request, identities } = responsesToGeminiChat(payload)
   const chat = await createViaChatCompletions(request, headers)
-  if ("choices" in chat) return geminiChatToResponse(chat, identities)
-  return geminiChatStream(chat, payload.model, identities)
+  if ("choices" in chat) {
+    if (isZeroOutputErrorResponse(chat)) {
+      const retryChat = await retryNonStreamingAtLowerEffort(request, headers)
+      if (retryChat) return geminiChatToResponse(retryChat, identities)
+    }
+    return geminiChatToResponse(chat, identities)
+  }
+  return streamWithZeroOutputRetry(
+    chat,
+    new StreamAdapter(payload.model, identities),
+    buildStreamRetry(request, headers),
+  )
 }
