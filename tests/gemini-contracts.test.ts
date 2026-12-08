@@ -99,6 +99,54 @@ describe("Gemini tool contracts", () => {
         .request.tools?.[0].function.parameters,
     ).toEqual(definition.parameters)
   })
+
+  test("adapts json_object and json_schema text.format to Gemini json_object mode", () => {
+    const jsonObj = {
+      model,
+      input: "Return json",
+      text: { format: { type: "json_object" } },
+    } as unknown as ResponsesPayload
+    const objReq = responsesToGeminiChat(jsonObj).request
+    expect(objReq.response_format).toEqual({ type: "json_object" })
+    expect(objReq.messages).toEqual([
+      { role: "user", content: [{ type: "text", text: "Return json" }] },
+    ])
+
+    const schema = {
+      type: "object",
+      properties: { title: { type: "string" } },
+      required: ["title"],
+      additionalProperties: false,
+    }
+    const jsonSchema = {
+      model,
+      instructions: "Base rules.",
+      input: "Summarize task",
+      text: {
+        format: {
+          type: "json_schema",
+          name: "task_title",
+          strict: true,
+          schema,
+        },
+      },
+    } as unknown as ResponsesPayload
+    const schemaReq = responsesToGeminiChat(jsonSchema).request
+    expect(schemaReq.response_format).toEqual({ type: "json_object" })
+    expect(schemaReq.messages[0].role).toBe("system")
+    const sysContent = schemaReq.messages[0].content
+    expect(typeof sysContent).toBe("string")
+    expect(sysContent).toContain("Base rules.")
+    expect(sysContent).toContain('"task_title"')
+    expect(sysContent).toContain(JSON.stringify(schema))
+
+    const badFormat = {
+      model,
+      input: "hi",
+      text: { format: { type: "xml" } },
+    } as unknown as ResponsesPayload
+    expect(() => responsesToGeminiChat(badFormat)).toThrow("text.format.type")
+  })
 })
 
 describe("Gemini terminal response contracts", () => {

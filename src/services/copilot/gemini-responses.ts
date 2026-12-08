@@ -28,6 +28,7 @@ import {
   retryNonStreamingAtLowerEffort,
   streamWithZeroOutputRetry,
 } from "./gemini-retry"
+import { adaptGeminiTextFormat } from "./gemini-text-format"
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -351,19 +352,15 @@ function validateRequest(raw: unknown): Record<string, unknown> {
 
 export function responsesToGeminiChat(payload: ResponsesPayload) {
   const raw = validateRequest(payload)
-  if (
-    isRecord(raw.text)
-    && isRecord(raw.text.format)
-    && raw.text.format.type !== "text"
-  ) {
-    invalid(
-      "Gemini Responses currently supports only plain-text output formatting.",
-    )
-  }
+  const outputFormat = adaptGeminiTextFormat(raw)
   const tools = new ToolAdapter()
   const messages: Array<Message> = []
-  if (payload.instructions)
-    messages.push({ role: "system", content: payload.instructions })
+  const systemParts: Array<string> = []
+  if (payload.instructions) systemParts.push(payload.instructions)
+  if (outputFormat.schemaInstruction)
+    systemParts.push(outputFormat.schemaInstruction)
+  if (systemParts.length > 0)
+    messages.push({ role: "system", content: systemParts.join("\n\n") })
   const input: unknown =
     typeof payload.input === "string" ?
       [{ role: "user", content: payload.input }]
@@ -382,6 +379,9 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
     stream: payload.stream,
     max_tokens: payload.max_output_tokens,
     reasoning_effort: payload.reasoning?.effort,
+    ...(outputFormat.responseFormat && {
+      response_format: outputFormat.responseFormat,
+    }),
     ...(tools.tools.length > 0 && { tools: tools.tools }),
     ...(payload.parallel_tool_calls !== undefined && {
       parallel_tool_calls: payload.parallel_tool_calls,
