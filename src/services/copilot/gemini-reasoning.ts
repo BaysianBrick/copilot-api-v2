@@ -35,6 +35,46 @@ export function createReasoningOutputItem(
   }
 }
 
+export function normalizeGeminiUsage(
+  tokens:
+    | {
+        prompt_tokens: number
+        completion_tokens: number
+        total_tokens: number
+        prompt_tokens_details?: { cached_tokens: number }
+      }
+    | undefined,
+) {
+  if (!tokens) return undefined
+  return {
+    input_tokens: tokens.prompt_tokens,
+    output_tokens: tokens.completion_tokens,
+    total_tokens: tokens.total_tokens,
+    ...(tokens.prompt_tokens_details && {
+      input_tokens_details: tokens.prompt_tokens_details,
+    }),
+  }
+}
+
+export function hasVisibleGeminiText(
+  output: Array<{
+    type: string
+    content?: Array<unknown>
+  }>,
+): boolean {
+  return output.some(
+    (item) =>
+      item.type === "message"
+      && Array.isArray(item.content)
+      && item.content.some(
+        (part) =>
+          isRecord(part)
+          && typeof part.text === "string"
+          && part.text.trim().length > 0,
+      ),
+  )
+}
+
 export function appendReasoningDelta(
   context: {
     state: { index: number | undefined }

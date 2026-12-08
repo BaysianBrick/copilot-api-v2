@@ -91,7 +91,7 @@ export interface ResponsesPayload {
   input: ResponsesInput
   instructions?: string
   max_output_tokens?: number | null
-  reasoning?: { effort: string }
+  reasoning?: { effort?: string; summary?: string }
   tools?: Array<ResponsesTool>
   parallel_tool_calls?: boolean | null
   tool_choice?:

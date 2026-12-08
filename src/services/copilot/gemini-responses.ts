@@ -28,6 +28,8 @@ import {
   appendReasoningSummary,
   createReasoningOutputItem,
   finalizeReasoningEvents,
+  hasVisibleGeminiText,
+  normalizeGeminiUsage,
 } from "./gemini-reasoning"
 import {
   buildStreamRetry,
@@ -392,18 +394,6 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
   }
 }
 
-function normalizeUsage(tokens: Tokens): ResponsesResult["usage"] {
-  if (!tokens) return undefined
-  return {
-    input_tokens: tokens.prompt_tokens,
-    output_tokens: tokens.completion_tokens,
-    total_tokens: tokens.total_tokens,
-    ...(tokens.prompt_tokens_details && {
-      input_tokens_details: tokens.prompt_tokens_details,
-    }),
-  }
-}
-
 function result(
   base: Pick<ResponsesResult, "id" | "model" | "created_at">,
   output: Array<OutputItem>,
@@ -426,7 +416,7 @@ function result(
   if (finish === "tool_calls" && !hasTools) {
     throw new Error("Gemini ended with tool_calls but returned no tools.")
   }
-  if (finish === "stop" && !hasTools && !hasVisibleText(output)) {
+  if (finish === "stop" && !hasTools && !hasVisibleGeminiText(output)) {
     throw new Error(
       "Gemini returned an empty response with finish_reason stop.",
     )
@@ -437,19 +427,9 @@ function result(
     object: "response",
     output,
     status: reason ? "incomplete" : "completed",
-    usage: normalizeUsage(completion.tokens),
+    usage: normalizeGeminiUsage(completion.tokens),
     incomplete_details: reason ? { reason } : null,
   }
-}
-
-function hasVisibleText(output: Array<OutputItem>): boolean {
-  return output.some(
-    (item) =>
-      item.type === "message"
-      && item.content.some(
-        (part) => typeof part.text === "string" && part.text.trim().length > 0,
-      ),
-  )
 }
 
 function completedTool(
@@ -477,16 +457,25 @@ function toolIdentity(
   return identity
 }
 
+export interface GeminiOutputOptions {
+  expectJson?: boolean
+  includeReasoning?: boolean
+}
+
 export function geminiChatToResponse(
   chat: ChatCompletionResponse,
   identities: Map<string, ToolIdentity>,
-  expectJson = false,
+  options: boolean | GeminiOutputOptions = false,
 ): ResponsesResult {
+  const expectJson =
+    typeof options === "boolean" ? options : options.expectJson === true
+  const includeReasoning =
+    typeof options === "boolean" ? true : options.includeReasoning !== false
   if (chat.choices.length === 0)
     throw new Error("Gemini returned no completion choice.")
   const choice = chat.choices[0]
   const output: Array<OutputItem> = []
-  if (choice.message.reasoning_text) {
+  if (includeReasoning && choice.message.reasoning_text) {
     output.push(createReasoningOutputItem(choice.message.reasoning_text))
   }
   if (choice.message.content) {
@@ -541,14 +530,16 @@ class StreamAdapter {
   private base: Pick<ResponsesResult, "id" | "model" | "created_at">
   private identities: Map<string, ToolIdentity>
   private expectJson: boolean
+  private includeReasoning: boolean
 
   constructor(
     model: string,
     identities: Map<string, ToolIdentity>,
-    expectJson = false,
+    options: GeminiOutputOptions = {},
   ) {
     this.identities = identities
-    this.expectJson = expectJson
+    this.expectJson = options.expectJson === true
+    this.includeReasoning = options.includeReasoning !== false
     this.base = {
       model,
       id: `resp_${randomUUID()}`,
@@ -593,7 +584,7 @@ class StreamAdapter {
     const choice = chunk.choices[0]
     if (choice.finish_reason) this.finish = choice.finish_reason
     const events: Array<ResponsesStreamItem> = []
-    if (choice.delta.reasoning_text) {
+    if (this.includeReasoning && choice.delta.reasoning_text) {
       events.push(
         ...appendReasoningDelta(
           {
@@ -794,7 +785,7 @@ class StreamAdapter {
         object: "response",
         status: "failed",
         output: this.output,
-        usage: normalizeUsage(this.tokens),
+        usage: normalizeGeminiUsage(this.tokens),
         error: {
           code: "upstream_error",
           message: error instanceof Error ? error.message : String(error),
@@ -806,7 +797,7 @@ class StreamAdapter {
   isRetryableZeroOutputError(): boolean {
     return (
       (this.finish === "error" || this.finish === null)
-      && this.output.length === 0
+      && this.output.every((item) => item.type === "reasoning")
     )
   }
 
@@ -830,18 +821,21 @@ export async function createGeminiResponses(
   headers?: Record<string, string>,
 ) {
   const { request, identities, expectJson } = responsesToGeminiChat(payload)
+  const options: GeminiOutputOptions = {
+    expectJson,
+    includeReasoning: payload.reasoning?.summary !== "none",
+  }
   const chat = await createViaChatCompletions(request, headers)
   if ("choices" in chat) {
     if (isZeroOutputErrorResponse(chat)) {
       const retryChat = await retryNonStreamingAtLowerEffort(request, headers)
-      if (retryChat)
-        return geminiChatToResponse(retryChat, identities, expectJson)
+      if (retryChat) return geminiChatToResponse(retryChat, identities, options)
     }
-    return geminiChatToResponse(chat, identities, expectJson)
+    return geminiChatToResponse(chat, identities, options)
   }
   return streamWithZeroOutputRetry(
     chat,
-    new StreamAdapter(payload.model, identities, expectJson),
+    new StreamAdapter(payload.model, identities, options),
     buildStreamRetry(request, headers),
   )
 }

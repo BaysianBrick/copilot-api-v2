@@ -283,6 +283,42 @@ describe("Gemini reasoning summary forwarding", () => {
     const response = completed?.response as { output?: Array<unknown> }
     expect(response.output).toHaveLength(2)
   })
+
+  test("omits reasoning summary when reasoning.summary is none", async () => {
+    const savedToken = state.copilotToken
+    state.copilotToken = "fixture-token"
+    const fetchMock = spyOn(globalThis, "fetch")
+    fetchMock.mockClear()
+    try {
+      fetchMock.mockResolvedValueOnce(
+        sseResponse([
+          chunk({ reasoning_text: "Hidden thought" }, null),
+          chunk({ content: "Visible." }, "stop"),
+        ]),
+      )
+      const stream = (await createGeminiResponses({
+        model,
+        input: "hi",
+        reasoning: { effort: "high", summary: "none" },
+        stream: true,
+      })) as AsyncIterable<{ data?: string }>
+      const events: Array<Record<string, unknown>> = []
+      for await (const event of stream) {
+        events.push(JSON.parse(event.data ?? "{}") as Record<string, unknown>)
+      }
+      expect(
+        events.some((e) => String(e.type).includes("reasoning_summary")),
+      ).toBe(false)
+      const completed = events.find((e) => e.type === "response.completed")
+      const output = (
+        completed?.response as { output?: Array<{ type: string }> }
+      ).output
+      expect(output?.map((o) => o.type)).toEqual(["message"])
+    } finally {
+      fetchMock.mockRestore()
+      Object.assign(state, { copilotToken: savedToken })
+    }
+  })
 })
 
 describe("Gemini terminal response contracts", () => {
@@ -448,7 +484,68 @@ describe("Gemini zero-output finish_reason=error fallback retry", () => {
       Object.assign(state, { copilotToken: savedToken })
     }
   })
+})
 
+describe("Gemini zero-output error retry after reasoning", () => {
+  test("retries even when failed attempt emitted reasoning_text before error", async () => {
+    const savedToken = state.copilotToken
+    state.copilotToken = "fixture-token"
+    const fetchMock = spyOn(globalThis, "fetch")
+    fetchMock.mockClear()
+    try {
+      fetchMock
+        .mockResolvedValueOnce(
+          sseResponse([
+            chunk(
+              { reasoning_text: "**Thinking**\nStuck on attempt 1." },
+              null,
+            ),
+            chunk({}, "error"),
+          ]),
+        )
+        .mockResolvedValueOnce(
+          sseResponse([
+            chunk({ reasoning_text: "**Retrying**\nContinuing." }, null),
+            chunk({ content: "RECOVERED_AFTER_REASONING" }, "stop"),
+          ]),
+        )
+      const stream = (await createGeminiResponses({
+        model,
+        input: "Summarize.",
+        reasoning: { effort: "high", summary: "auto" },
+        stream: true,
+      })) as AsyncIterable<{ data?: string }>
+      const events: Array<Record<string, unknown>> = []
+      for await (const event of stream) {
+        events.push(JSON.parse(event.data ?? "{}") as Record<string, unknown>)
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(events.map((e) => e.sequence_number)).toEqual(
+        events.map((_, i) => i),
+      )
+      expect(events.at(-1)).toMatchObject({
+        type: "response.completed",
+        response: {
+          output: [
+            { type: "reasoning", status: "completed" },
+            { type: "reasoning", status: "completed" },
+            {
+              type: "message",
+              content: [
+                { type: "output_text", text: "RECOVERED_AFTER_REASONING" },
+              ],
+            },
+          ],
+        },
+      })
+    } finally {
+      fetchMock.mockRestore()
+      Object.assign(state, { copilotToken: savedToken })
+    }
+  })
+})
+
+describe("Gemini zero-output finish_reason=error guards", () => {
   test("does not retry after visible text or tool output has already been emitted", async () => {
     const savedToken = state.copilotToken
     state.copilotToken = "fixture-token"
