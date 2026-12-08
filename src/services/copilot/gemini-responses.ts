@@ -42,7 +42,10 @@ import {
   adaptGeminiToolChoice,
   unwrapJsonCodeFence,
 } from "./gemini-text-format"
-import { liftToolImagesToUserMessages } from "./gemini-tool-images"
+import {
+  fitGeminiRequestBody,
+  liftToolImagesToUserMessages,
+} from "./gemini-tool-images"
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -389,7 +392,7 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
   )
   if (adaptedToolChoice !== undefined) request.tool_choice = adaptedToolChoice
   return {
-    request,
+    request: fitGeminiRequestBody(request),
     identities: tools.identities,
     expectJson: outputFormat.expectJson === true,
   }

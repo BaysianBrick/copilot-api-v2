@@ -1,4 +1,15 @@
-import type { ContentPart, ImagePart, Message } from "./create-chat-completions"
+import consola from "consola"
+
+import type {
+  ChatCompletionsPayload,
+  ContentPart,
+  ImagePart,
+  Message,
+} from "./create-chat-completions"
+
+const DEFAULT_MAX_REQUEST_BYTES = 4_500_000
+const DROPPED_IMAGE_NOTE =
+  "[Earlier image omitted to stay within upstream 5 MB request size limit; re-open it if needed.]"
 
 function splitToolContent(
   content: Message["content"],
@@ -69,4 +80,93 @@ export function liftToolImagesToUserMessages(
   }
   flushImages()
   return result
+}
+
+function dropOldestImagesToFit(
+  messages: Array<Message>,
+  maxBytes: number,
+): { messages: Array<Message>; omitted: number } {
+  let remainingBytes = Buffer.byteLength(JSON.stringify(messages), "utf8")
+  if (remainingBytes <= maxBytes) return { messages, omitted: 0 }
+
+  const imageLocations: Array<{
+    msgIndex: number
+    partIndex: number
+    urlBytes: number
+  }> = []
+  for (const [msgIndex, message] of messages.entries()) {
+    if (!Array.isArray(message.content)) continue
+    for (const [partIndex, part] of message.content.entries()) {
+      if (part.type === "image_url") {
+        imageLocations.push({
+          msgIndex,
+          partIndex,
+          urlBytes: Buffer.byteLength(part.image_url.url, "utf8"),
+        })
+      }
+    }
+  }
+  if (imageLocations.length === 0) return { messages, omitted: 0 }
+
+  const toDrop = new Set<string>()
+  const noteBytes = Buffer.byteLength(DROPPED_IMAGE_NOTE, "utf8")
+  for (const loc of imageLocations) {
+    if (remainingBytes <= maxBytes) break
+    toDrop.add(`${loc.msgIndex}:${loc.partIndex}`)
+    remainingBytes -= Math.max(0, loc.urlBytes - noteBytes)
+  }
+  if (toDrop.size === 0) return { messages, omitted: 0 }
+
+  const compacted = messages.map((message, msgIndex) => {
+    if (!Array.isArray(message.content)) return message
+    let changed = false
+    const nextContent: Array<ContentPart> = message.content.map(
+      (part, partIndex) => {
+        if (!toDrop.has(`${msgIndex}:${partIndex}`)) return part
+        changed = true
+        return { type: "text", text: DROPPED_IMAGE_NOTE }
+      },
+    )
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+    return changed ? { ...message, content: nextContent } : message
+  })
+  return { messages: compacted, omitted: toDrop.size }
+}
+
+/**
+ * Copilot's upstream gateway enforces a ~5 MB HTTP body limit (413 Request Entity
+ * Too Large). Long Codex sessions that call view_image across multiple turns
+ * replay every historical base64 image on every turn and eventually cross 5 MB.
+ *
+ * When the serialized chat request exceeds maxBytes, replace the oldest
+ * historical image_url parts with compact placeholders so the newest images and
+ * full text history stay intact and within the gateway budget.
+ */
+export function trimHistoricalImagesToBudget(
+  messages: Array<Message>,
+  overheadBytes = 0,
+  maxBytes = DEFAULT_MAX_REQUEST_BYTES,
+): { messages: Array<Message>; omitted: number } {
+  const messageBudget = Math.max(0, maxBytes - overheadBytes)
+  return dropOldestImagesToFit(messages, messageBudget)
+}
+
+export function fitGeminiRequestBody(
+  request: ChatCompletionsPayload,
+  maxBytes = DEFAULT_MAX_REQUEST_BYTES,
+): ChatCompletionsPayload {
+  const nonMessageBytes = Buffer.byteLength(
+    JSON.stringify({ ...request, messages: [] }),
+    "utf8",
+  )
+  const { messages, omitted } = trimHistoricalImagesToBudget(
+    request.messages,
+    nonMessageBytes,
+    maxBytes,
+  )
+  if (omitted === 0) return request
+  consola.warn(
+    `Omitted ${omitted} oldest historical image(s) from Gemini request to stay under upstream body size limit.`,
+  )
+  return { ...request, messages }
 }

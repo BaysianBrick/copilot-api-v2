@@ -10,6 +10,7 @@ import {
   geminiChatToResponse,
   responsesToGeminiChat,
 } from "~/services/copilot/gemini-responses"
+import { trimHistoricalImagesToBudget } from "~/services/copilot/gemini-tool-images"
 
 const model = "gemini-4-neon"
 const definition = {
@@ -781,5 +782,40 @@ describe("Gemini tool image lifting", () => {
       },
     ])
     expect(p).toEqual(before)
+  })
+
+  test("drops oldest historical images first when serialized request exceeds budget", () => {
+    const img = (ch: string, size: number) => ({
+      type: "image_url" as const,
+      image_url: { url: `data:image/png;base64,${ch.repeat(size)}` },
+    })
+    const messages = [
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "turn 1" }, img("A", 1200)],
+      },
+      { role: "assistant" as const, content: "saw 1" },
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "turn 2" }, img("B", 1200)],
+      },
+      { role: "assistant" as const, content: "saw 2" },
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "turn 3" }, img("C", 1200)],
+      },
+    ]
+    const before = structuredClone(messages)
+    const { messages: trimmed, omitted } = trimHistoricalImagesToBudget(
+      messages,
+      0,
+      2200,
+    )
+    expect(omitted).toBe(2)
+    expect(JSON.stringify(trimmed)).not.toContain("AAAA")
+    expect(JSON.stringify(trimmed)).not.toContain("BBBB")
+    expect(JSON.stringify(trimmed)).toContain("CCCC")
+    expect(JSON.stringify(trimmed)).toContain("Earlier image omitted")
+    expect(messages).toEqual(before)
   })
 })
