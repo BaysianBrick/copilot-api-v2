@@ -56,7 +56,11 @@ const calculateContentPartsTokens = (
   let tokens = 0
   for (const part of contentParts) {
     if (part.type === "image_url") {
-      tokens += encodeText(encoder, part.image_url.url).length + 85
+      const url = part.image_url.url
+      // Never BPE-encode base64 data URLs: a few screenshots are megabytes of
+      // ASCII and block the event loop while producing bogus million-token counts.
+      tokens +=
+        url.startsWith("data:") ? 85 : encodeText(encoder, url).length + 85
     } else if (part.text) {
       tokens += encodeText(encoder, part.text).length
     }

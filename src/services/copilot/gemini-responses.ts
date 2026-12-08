@@ -42,6 +42,7 @@ import {
   adaptGeminiToolChoice,
   unwrapJsonCodeFence,
 } from "./gemini-text-format"
+import { liftToolImagesToUserMessages } from "./gemini-tool-images"
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -370,7 +371,7 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
   tools.add(raw.tools)
   const request: ChatCompletionsPayload = {
     model: payload.model,
-    messages,
+    messages: liftToolImagesToUserMessages(messages),
     stream: payload.stream,
     max_tokens: payload.max_output_tokens,
     reasoning_effort: payload.reasoning?.effort,

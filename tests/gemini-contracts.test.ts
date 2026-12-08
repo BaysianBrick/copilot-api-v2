@@ -696,3 +696,90 @@ describe("Gemini zero-output finish_reason=error guards", () => {
     }
   })
 })
+
+describe("Gemini tool image lifting", () => {
+  test("lifts image parts out of tool outputs into a trailing user message", () => {
+    const p = {
+      model,
+      input: [
+        { role: "user", content: "Inspect these two screenshots." },
+        {
+          type: "custom_tool_call",
+          call_id: "call_1",
+          name: "exec",
+          input: "view1",
+        },
+        {
+          type: "custom_tool_call",
+          call_id: "call_2",
+          name: "exec",
+          input: "view2",
+        },
+        {
+          type: "custom_tool_call_output",
+          call_id: "call_1",
+          output: [
+            { type: "input_text", text: "img1:" },
+            { type: "input_image", image_url: "data:image/png;base64,AAA=" },
+          ],
+        },
+        {
+          type: "custom_tool_call_output",
+          call_id: "call_2",
+          output: "plain text result",
+        },
+      ],
+    } as unknown as ResponsesPayload
+    const before = structuredClone(p)
+    const { request } = responsesToGeminiChat(p)
+    expect(request.messages).toEqual([
+      {
+        role: "user",
+        content: [{ type: "text", text: "Inspect these two screenshots." }],
+      },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "call_1",
+            type: "function",
+            function: { name: "exec", arguments: '{"input":"view1"}' },
+          },
+          {
+            id: "call_2",
+            type: "function",
+            function: { name: "exec", arguments: '{"input":"view2"}' },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: "call_1",
+        content: [
+          { type: "text", text: "img1:" },
+          {
+            type: "text",
+            text: "[Tool call_1 returned 1 image(s); attached in the following user message.]",
+          },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: "call_2",
+        content: "plain text result",
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Images returned by Tool call_1:" },
+          {
+            type: "image_url",
+            image_url: { url: "data:image/png;base64,AAA=" },
+          },
+        ],
+      },
+    ])
+    expect(p).toEqual(before)
+  })
+})

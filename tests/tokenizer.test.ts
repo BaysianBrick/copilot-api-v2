@@ -34,4 +34,27 @@ describe("token counting", () => {
 
     expect(count.input).toBeGreaterThan(0)
   })
+
+  test("does not BPE-encode base64 data URL images", async () => {
+    const largeBase64 = "A".repeat(200_000)
+    const payload: ChatCompletionsPayload = {
+      model: model.id,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "describe" },
+            {
+              type: "image_url",
+              image_url: { url: `data:image/png;base64,${largeBase64}` },
+            },
+          ],
+        },
+      ],
+    }
+
+    const count = await getTokenCount(payload, model)
+
+    expect(count.input).toBeLessThan(200)
+  })
 })
