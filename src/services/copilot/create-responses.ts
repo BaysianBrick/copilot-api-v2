@@ -31,12 +31,14 @@ export type ResponsesContentPart = ResponsesInputText | ResponsesInputImage
 
 export interface ResponsesMessageItem {
   type?: "message"
+  id?: string
   role: "user" | "assistant" | "system" | "developer"
   content: string | Array<ResponsesContentPart | { type: string; text: string }>
 }
 
 export interface ResponsesFunctionCallItem {
   type: "function_call"
+  id?: string
   call_id: string
   name: string
   arguments: string
@@ -44,6 +46,7 @@ export interface ResponsesFunctionCallItem {
 
 export interface ResponsesFunctionCallOutputItem {
   type: "function_call_output"
+  id?: string
   call_id: string
   output: string
 }
@@ -68,6 +71,18 @@ export interface ResponsesNamespaceItem {
   tools: Array<ResponsesNamespaceTool>
 }
 
+export interface ResponsesReasoningItem {
+  type: "reasoning"
+  id?: string
+  summary?: Array<unknown>
+  encrypted_content?: string
+}
+
+export interface ResponsesItemReference {
+  type: "item_reference"
+  id: string
+}
+
 export type ResponsesInputItem =
   | ResponsesMessageItem
   | ResponsesFunctionCallItem
@@ -75,6 +90,8 @@ export type ResponsesInputItem =
   | ResponsesNamespaceItem
   | ResponsesOutputCustomToolCall
   | { type: "custom_tool_call_output"; call_id: string; output: string }
+  | ResponsesReasoningItem
+  | ResponsesItemReference
 
 export type ResponsesInput = string | Array<ResponsesInputItem>
 
@@ -241,6 +258,29 @@ export function adaptStaleAgentHistoryForCopilot(
   return compatibleInput === adaptedPayload.input ?
       adaptedPayload
     : { ...adaptedPayload, input: compatibleInput }
+}
+
+export function adaptConnectionBoundHistoryForCopilot(
+  payload: ResponsesPayload,
+): NormalizedResponsesPayload {
+  const adaptedPayload = adaptStaleAgentHistoryForCopilot(payload)
+  const input = adaptedPayload.input.map((item) => {
+    if (item.type === "item_reference") return item
+    const hasId = "id" in item
+    const hasEncryptedReasoning =
+      item.type === "reasoning" && item.encrypted_content !== undefined
+    if (!hasId && !hasEncryptedReasoning) return item
+
+    const compatibleItem = { ...item }
+    if ("id" in compatibleItem) delete compatibleItem.id
+    if (compatibleItem.type === "reasoning") {
+      delete compatibleItem.encrypted_content
+    }
+    return compatibleItem
+  })
+  return input.some((item, index) => item !== adaptedPayload.input[index]) ?
+      { ...adaptedPayload, input }
+    : adaptedPayload
 }
 
 function stripConsumedAgentEncryption(
@@ -697,16 +737,40 @@ async function fetchResponses(
   payload: NormalizedResponsesPayload,
   headers: Record<string, string>,
 ): Promise<Response> {
-  const response = await fetch(`${copilotBaseUrl(state)}/responses`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(payload),
-  })
+  const request = (requestPayload: NormalizedResponsesPayload) =>
+    fetch(`${copilotBaseUrl(state)}/responses`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(requestPayload),
+    })
+  let response = await request(payload)
+  if (response.status === 400) {
+    const body = parseStreamData(await response.clone().text())
+    if (isConnectionBoundHistoryError(body)) {
+      const recoveryPayload = adaptConnectionBoundHistoryForCopilot(payload)
+      if (recoveryPayload !== payload) {
+        consola.warn(
+          "Retrying Responses without connection-bound item IDs and reasoning encryption",
+        )
+        response = await request(recoveryPayload)
+      }
+    }
+  }
   if (!response.ok) {
     consola.error("Failed to create responses", response)
     throw new HTTPError("Failed to create responses", response)
   }
   return response
+}
+
+function isConnectionBoundHistoryError(value: unknown): boolean {
+  if (!value || typeof value !== "object" || !("error" in value)) return false
+  const error = value.error
+  if (!error || typeof error !== "object" || !("message" in error)) return false
+  return (
+    error.message === "input item does not belong to this connection"
+    || error.message === "input item ID does not belong to this connection"
+  )
 }
 
 // ---- Streaming event types ----

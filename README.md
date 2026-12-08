@@ -197,6 +197,15 @@ These endpoints mimic the OpenAI API structure.
 | `GET /v1/models`            | `GET`  | Lists the currently available models.                     |
 | `POST /v1/embeddings`       | `POST` | Creates an embedding vector representing the input text.  |
 
+Codex can also use `POST /v1/responses`, including streaming requests. If
+Copilot rejects resumed history with `input item does not belong to this
+connection` (or the `input item ID` variant), the proxy retries once without
+old item IDs and encrypted reasoning. Readable messages, reasoning summaries,
+tool call IDs, arguments, and outputs are preserved; client session files are
+not modified. Explicit `item_reference` IDs remain intact because they cannot
+be reconstructed from an ID alone. Other errors and failed retries are
+returned to the client.
+
 ### Anthropic Compatible Endpoints
 
 These endpoints are designed to be compatible with the Anthropic Messages API.
