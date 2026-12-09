@@ -29,12 +29,12 @@ import {
 } from "./create-responses"
 import {
   appendReasoningDelta,
-  appendReasoningSummary,
   closeReasoningItem,
   createReasoningOutputItem,
   finalizeReasoningEvents,
   hasVisibleGeminiText,
   normalizeGeminiUsage,
+  validateReasoningHistoryItem,
 } from "./gemini-reasoning"
 import {
   buildStreamRetry,
@@ -131,7 +131,7 @@ function appendInput(
       break
     }
     case "reasoning": {
-      appendReasoningSummary(item, messages)
+      validateReasoningHistoryItem(item)
       break
     }
     case undefined:
@@ -520,6 +520,7 @@ class StreamAdapter {
     const events: Array<ResponsesStreamItem> = []
     if (this.includeReasoning && choice.delta.reasoning_text) {
       events.push(
+        ...this.closeMessage(),
         ...appendReasoningDelta(
           {
             state: this.reasoningState,
@@ -537,7 +538,11 @@ class StreamAdapter {
       )
     }
     for (const call of choice.delta.tool_calls ?? []) {
-      events.push(...this.closeReasoning(), ...this.tool(call))
+      events.push(
+        ...this.closeReasoning(),
+        ...this.closeMessage(),
+        ...this.tool(call),
+      )
     }
     return events
   }
@@ -549,6 +554,33 @@ class StreamAdapter {
       closed: this.closedItems,
       buildEvent: (type, fields) => this.event(type, fields),
     })
+  }
+
+  private closeMessage(status = "completed"): Array<ResponsesStreamItem> {
+    const index = this.messageIndex
+    if (index === undefined || this.closedItems.has(index)) return []
+    const item = this.output[index]
+    if (item.type !== "message") return []
+    if (this.expectJson && typeof item.content[0]?.text === "string") {
+      item.content[0].text = unwrapJsonCodeFence(item.content[0].text)
+    }
+    item.status = status
+    this.closedItems.add(index)
+    this.messageIndex = undefined
+    const fields = { output_index: index, item_id: item.id }
+    return [
+      this.event("response.output_text.done", {
+        ...fields,
+        content_index: 0,
+        text: item.content[0].text,
+      }),
+      this.event("response.content_part.done", {
+        ...fields,
+        content_index: 0,
+        part: item.content[0],
+      }),
+      this.event("response.output_item.done", { ...fields, item }),
+    ]
   }
 
   private message(delta: string): Array<ResponsesStreamItem> {
@@ -753,7 +785,7 @@ class StreamAdapter {
   }
 
   resetAttempt(): Array<ResponsesStreamItem> {
-    const closed = this.closeReasoning()
+    const closed = [...this.closeReasoning(), ...this.closeMessage()]
     this.finish = null
     this.tokens = undefined
     return closed

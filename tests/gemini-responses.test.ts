@@ -372,6 +372,15 @@ describe("Gemini cross-model history", () => {
         },
         { type: "function_call_output", call_id: "call_1", output: "42" },
         { type: "reasoning", encrypted_content: "opaque_without_summary" },
+        {
+          type: "reasoning",
+          summary: [
+            {
+              type: "summary_text",
+              text: "**Summarizing**\nInternal monologue that must not replay as assistant text.",
+            },
+          ],
+        },
         { role: "assistant", content: "The value is 42." },
         { role: "user", content: "Continue using that value." },
       ],
@@ -384,7 +393,7 @@ describe("Gemini cross-model history", () => {
       { role: "user", content: [{ type: "text", text: "Look up a key." }] },
       {
         role: "assistant",
-        content: "Use lookup for key a.",
+        content: null,
         tool_calls: [
           {
             id: "call_1",
@@ -404,6 +413,7 @@ describe("Gemini cross-model history", () => {
       },
     ])
     expect(JSON.stringify(request)).not.toContain("opaque_")
+    expect(JSON.stringify(request)).not.toContain("Internal monologue")
     expect(p).toEqual(before)
   })
 

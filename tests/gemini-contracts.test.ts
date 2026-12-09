@@ -296,6 +296,73 @@ describe("Gemini reasoning summary forwarding", () => {
     expect(response.output).toHaveLength(2)
   })
 
+  test("closes commentary message item before starting tool_calls in the same stream", async () => {
+    const streamEvents = await collect([
+      chunk({ reasoning_text: "**Checking**\nPlan tool call." }, null),
+      chunk({ content: "Looking up the key now." }, null),
+      chunk(
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_1",
+              type: "function",
+              function: {
+                name: "functions__lookup",
+                arguments: '{"key":"a"}',
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      ),
+    ])
+
+    const reasoningDoneIdx = streamEvents.findIndex(
+      (e) =>
+        e.type === "response.output_item.done"
+        && (e.item as { type?: string }).type === "reasoning",
+    )
+    const messageAddedIdx = streamEvents.findIndex(
+      (e) =>
+        e.type === "response.output_item.added"
+        && (e.item as { type?: string }).type === "message",
+    )
+    const messageDoneIdx = streamEvents.findIndex(
+      (e) =>
+        e.type === "response.output_item.done"
+        && (e.item as { type?: string }).type === "message",
+    )
+    const toolAddedIdx = streamEvents.findIndex(
+      (e) =>
+        e.type === "response.output_item.added"
+        && (e.item as { type?: string }).type === "function_call",
+    )
+    const toolDoneIdx = streamEvents.findIndex(
+      (e) =>
+        e.type === "response.output_item.done"
+        && (e.item as { type?: string }).type === "function_call",
+    )
+
+    expect(reasoningDoneIdx).toBeGreaterThan(-1)
+    expect(messageAddedIdx).toBeGreaterThan(reasoningDoneIdx)
+    expect(messageDoneIdx).toBeGreaterThan(messageAddedIdx)
+    expect(toolAddedIdx).toBeGreaterThan(messageDoneIdx)
+    expect(toolDoneIdx).toBeGreaterThan(toolAddedIdx)
+
+    const completed = streamEvents.find((e) => e.type === "response.completed")
+    const output = (
+      completed?.response as {
+        output?: Array<{ type: string; status?: string }>
+      }
+    ).output
+    expect(output?.map((o) => [o.type, o.status])).toEqual([
+      ["reasoning", "completed"],
+      ["message", "completed"],
+      ["function_call", "completed"],
+    ])
+  })
+
   test("omits reasoning summary when reasoning.summary is none", async () => {
     const savedToken = state.copilotToken
     state.copilotToken = "fixture-token"

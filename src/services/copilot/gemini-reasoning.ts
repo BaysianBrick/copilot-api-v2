@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto"
 
 import { HTTPError } from "~/lib/error"
 
-import type { Message } from "./create-chat-completions"
 import type {
   ResponsesOutputReasoning,
   ResponsesStreamItem,
@@ -196,23 +195,26 @@ function invalid(message: string): never {
   )
 }
 
-export function appendReasoningSummary(
+/**
+ * Validate a replayed Responses `reasoning` item without re-injecting its
+ * readable summary as an `assistant` message. Replaying reasoning summaries as
+ * plain assistant turns creates consecutive assistant messages and primes
+ * Gemini to leak internal monologue into visible `delta.content` instead of
+ * `reasoning_text`.
+ */
+export function validateReasoningHistoryItem(
   item: Record<string, unknown>,
-  messages: Array<Message>,
 ): void {
   if (item.encrypted_content)
     consola.warn(
-      "Gemini history omits non-portable encrypted reasoning; readable summaries and conversation history are preserved.",
+      "Gemini history omits non-portable encrypted reasoning; conversation messages and tool history are preserved.",
     )
   if (item.summary === undefined) return
   if (!Array.isArray(item.summary)) invalid("Invalid reasoning summary.")
-  const content = item.summary.map((part: unknown): string => {
+  for (const part of item.summary) {
     if (!isRecord(part) || part.type !== "summary_text")
       invalid("Unsupported reasoning summary part.")
     if (typeof part.text !== "string")
       invalid("Expected a string for reasoning summary.")
-    return part.text
-  })
-  if (content.length > 0)
-    messages.push({ role: "assistant", content: content.join("\n") })
+  }
 }
