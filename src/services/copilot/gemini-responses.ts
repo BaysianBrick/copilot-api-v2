@@ -48,6 +48,7 @@ import {
   unwrapJsonCodeFence,
 } from "./gemini-text-format"
 import {
+  appendTextToLastToolMessage,
   fitGeminiRequestBody,
   liftToolImagesToUserMessages,
 } from "./gemini-tool-images"
@@ -136,7 +137,7 @@ function appendInput(
     case undefined:
     case "message": {
       const inConversation = messages.some((msg) => msg.role !== "system")
-      messages.push(inputMessage(item, inConversation))
+      appendInputMessage(item, messages, inConversation)
       break
     }
     default: {
@@ -191,10 +192,14 @@ function appendCodexNotification(
     || !item.id.startsWith("fco_")
   )
     return false
-  messages.push({
-    role: "user",
-    content: `Codex thread notification (codex_tui.send_message_to_thread):\n${text(item.output, "thread notification")}`,
-  })
+  const notification = `Codex thread notification (codex_tui.send_message_to_thread):\n${text(item.output, "thread notification")}`
+  if (
+    !appendTextToLastToolMessage(messages, [
+      { type: "text", text: notification },
+    ])
+  ) {
+    messages.push({ role: "user", content: notification })
+  }
   return true
 }
 
@@ -216,22 +221,23 @@ function appendAgentMessage(
     author: text(item.author, "agent author"),
     recipient: text(item.recipient, "agent recipient"),
   }
-  messages.push({
-    role: "user",
-    content: [
-      {
-        type: "text",
-        text: `Codex agent message ${JSON.stringify(identity)}:`,
-      },
-      ...messageContent(item.content),
-    ],
-  })
+  const content: Array<ContentPart> = [
+    {
+      type: "text",
+      text: `Codex agent message ${JSON.stringify(identity)}:`,
+    },
+    ...messageContent(item.content),
+  ]
+  if (!appendTextToLastToolMessage(messages, content)) {
+    messages.push({ role: "user", content })
+  }
 }
 
-function inputMessage(
+function appendInputMessage(
   item: Record<string, unknown>,
+  messages: Array<Message>,
   inConversation: boolean,
-): Message {
+): void {
   const role = item.role
   if (
     role !== "user"
@@ -242,14 +248,15 @@ function inputMessage(
     invalid(`Unsupported Gemini message role: ${String(role)}.`)
   }
   const content = messageContent(item.content)
-  // Copilot's Gemini backend hoists all role="system" messages into the top
-  // system_instruction block. Keeping mid-conversation developer/system updates
-  // (such as Codex <command_sessions> snapshots) as role="user" preserves their
-  // chronological position and avoids invalidating the entire prompt cache.
+  const isMidConvSystem =
+    (role === "developer" || role === "system") && inConversation
+  if (isMidConvSystem && appendTextToLastToolMessage(messages, content)) {
+    return
+  }
   let mappedRole: "user" | "assistant" | "system" =
     role === "developer" ? "system" : role
-  if (mappedRole === "system" && inConversation) mappedRole = "user"
-  return {
+  if (isMidConvSystem) mappedRole = "user"
+  messages.push({
     role: mappedRole,
     // Copilot's Gemini backend silently ignores assistant text-part arrays.
     // Keep assistant answers as strings so previous turns remain visible.
@@ -257,7 +264,7 @@ function inputMessage(
       role === "assistant" && content.every((part) => part.type === "text") ?
         content.map((part) => part.text).join("\n")
       : content,
-  }
+  })
 }
 
 export function responsesToGeminiChat(payload: ResponsesPayload) {

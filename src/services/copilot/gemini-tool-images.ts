@@ -194,3 +194,44 @@ export function fitGeminiRequestBody(
   )
   return { ...request, messages }
 }
+
+/**
+ * Copilot's Gemini backend maintains separate prompt-cache states when a request
+ * ends in role="tool" versus role="user": appending a role="user" notification
+ * (e.g. Codex <command_sessions>, <turn_aborted>, or subagent agent_message)
+ * directly after a tool output invalidates the entire multi-hundred-thousand-token
+ * tool-loop prefix cache.
+ *
+ * Fold text-only mid-conversation notifications into the immediately preceding
+ * role="tool" message when one exists so the conversation stays in the tool-loop
+ * cache pool without losing any text or mutating earlier messages.
+ */
+export function appendTextToLastToolMessage(
+  messages: Array<Message>,
+  parts: Array<ContentPart>,
+): boolean {
+  const last = messages.at(-1)
+  if (last?.role !== "tool") return false
+  if (!parts.every((part) => part.type === "text")) return false
+  const joined = parts
+    .map((part) => part.text)
+    .filter((line) => line.length > 0)
+    .join("\n")
+  if (!joined) return true
+  if (typeof last.content === "string") {
+    messages[messages.length - 1] = {
+      ...last,
+      content: last.content ? `${last.content}\n\n${joined}` : joined,
+    }
+    return true
+  }
+  if (Array.isArray(last.content)) {
+    messages[messages.length - 1] = {
+      ...last,
+      content: [...last.content, { type: "text", text: `\n${joined}` }],
+    }
+    return true
+  }
+  messages[messages.length - 1] = { ...last, content: joined }
+  return true
+}

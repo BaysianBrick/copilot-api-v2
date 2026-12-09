@@ -301,4 +301,52 @@ describe("Gemini compatibility hardening", () => {
       "Mid-conversation system note.",
     )
   })
+
+  test("folds mid-conversation developer/agent notifications into preceding tool output to avoid tool->user cache reset", () => {
+    const { request } = responsesToGeminiChat({
+      model,
+      instructions: "Top instructions.",
+      input: [
+        { role: "user", content: "Run check." },
+        {
+          type: "custom_tool_call",
+          call_id: "call_1",
+          name: "exec",
+          input: "ls",
+        },
+        {
+          type: "custom_tool_call_output",
+          call_id: "call_1",
+          output: [{ type: "input_text", text: "file_a.py" }],
+        },
+        {
+          type: "message",
+          role: "developer",
+          content: [
+            {
+              type: "input_text",
+              text: "<command_sessions>\n111: running\n</command_sessions>",
+            },
+          ],
+        },
+        {
+          type: "agent_message",
+          author: "/root/worker",
+          recipient: "/root",
+          content: [{ type: "input_text", text: "Worker finished." }],
+        },
+      ],
+    } as unknown as ResponsesPayload)
+    expect(request.messages.map((m) => m.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "tool",
+    ])
+    const toolContent = JSON.stringify(request.messages[3].content)
+    expect(toolContent).toContain("file_a.py")
+    expect(toolContent).toContain("111: running")
+    expect(toolContent).toContain("Codex agent message")
+    expect(toolContent).toContain("Worker finished.")
+  })
 })
