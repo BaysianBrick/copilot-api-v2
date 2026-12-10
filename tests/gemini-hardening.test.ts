@@ -1,15 +1,25 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 
 import type { ChatCompletionResponse } from "~/services/copilot/create-chat-completions"
 import type { ResponsesPayload } from "~/services/copilot/create-responses"
 
+import { state } from "~/lib/state"
 import {
+  createGeminiResponses,
   geminiChatToResponse,
   responsesToGeminiChat,
 } from "~/services/copilot/gemini-responses"
 import { trimHistoricalImagesToBudget } from "~/services/copilot/gemini-tool-images"
 
 const model = "gemini-4-neon"
+const sseResponse = (items: Array<unknown>) =>
+  new Response(
+    items
+      .map((item) => `data: ${JSON.stringify(item)}\n\n`)
+      .join("")
+      .concat("data: [DONE]\n\n"),
+    { headers: { "content-type": "text/event-stream" } },
+  )
 const chat = (): ChatCompletionResponse => ({
   id: "chat_1",
   model,
@@ -348,5 +358,88 @@ describe("Gemini compatibility hardening", () => {
     expect(toolContent).toContain("111: running")
     expect(toolContent).toContain("Codex agent message")
     expect(toolContent).toContain("Worker finished.")
+  })
+})
+
+describe("Gemini empty finish_reason=stop recovery", () => {
+  test("retries once with continuation_turn when trailing-tool stream ends with empty finish_reason=stop", async () => {
+    const savedToken = state.copilotToken
+    state.copilotToken = "fixture-token"
+    const fetchMock = spyOn(globalThis, "fetch")
+    fetchMock.mockClear()
+    try {
+      fetchMock
+        .mockResolvedValueOnce(
+          sseResponse([
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: { reasoning_text: "Silent thought." },
+                  finish_reason: null,
+                },
+              ],
+            },
+            {
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            },
+          ]),
+        )
+        .mockResolvedValueOnce(
+          sseResponse([
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: { content: "Recovered after empty stop." },
+                  finish_reason: "stop",
+                },
+              ],
+            },
+          ]),
+        )
+      const stream = (await createGeminiResponses({
+        model,
+        stream: true,
+        reasoning: { effort: "high" },
+        input: [
+          { role: "user", content: "Wait and report." },
+          {
+            type: "function_call",
+            call_id: "c_sleep",
+            name: "sleep",
+            arguments: '{"duration_ms":60000}',
+          },
+          {
+            type: "function_call_output",
+            call_id: "c_sleep",
+            output: "Sleep completed.",
+          },
+        ],
+        tools: [
+          {
+            type: "function",
+            name: "sleep",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+      })) as AsyncIterable<{ data?: string }>
+      const events: Array<Record<string, unknown>> = []
+      for await (const event of stream) {
+        events.push(JSON.parse(event.data ?? "{}") as Record<string, unknown>)
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const rawBody = fetchMock.mock.calls[1]?.[1]?.body
+      const retryBody = JSON.parse(
+        typeof rawBody === "string" ? rawBody : "{}",
+      ) as { messages?: Array<{ role: string; content: string }> }
+      expect(retryBody.messages?.at(-1)).toMatchObject({ role: "user" })
+      expect(events.at(-1)).toMatchObject({
+        type: "response.completed",
+      })
+    } finally {
+      fetchMock.mockRestore()
+      Object.assign(state, { copilotToken: savedToken })
+    }
   })
 })

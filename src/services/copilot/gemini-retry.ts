@@ -48,9 +48,10 @@ export function isZeroOutputErrorResponse(
 ): boolean {
   const choice = chat.choices.at(0)
   if (!choice) return false
+  const finish = choice.finish_reason as string
   return (
-    (choice.finish_reason as string) === "error"
-    && !choice.message.content
+    (finish === "error" || finish === "stop")
+    && !choice.message.content?.trim()
     && (choice.message.tool_calls?.length ?? 0) === 0
   )
 }
@@ -62,7 +63,7 @@ export async function retryNonStreamingAtLowerEffort(
   const retry = buildZeroOutputRetryRequest(request)
   if (!retry) return null
   consola.warn(
-    `Gemini ${request.model} ended with zero-output finish_reason=error at reasoning_effort=${request.reasoning_effort ?? "default"}; retrying once with ${retry.strategy}.`,
+    `Gemini ${request.model} ended with zero visible output at reasoning_effort=${request.reasoning_effort ?? "default"}; retrying once with ${retry.strategy}.`,
   )
   const retryChat = await createViaChatCompletions(retry.payload, headers)
   if (!("choices" in retryChat))
@@ -78,7 +79,7 @@ export function buildStreamRetry(
   if (!retry) return undefined
   return async () => {
     consola.warn(
-      `Gemini ${request.model} stream ended with zero-output finish_reason=error at reasoning_effort=${request.reasoning_effort ?? "default"}; retrying once with ${retry.strategy}.`,
+      `Gemini ${request.model} stream ended with zero visible output at reasoning_effort=${request.reasoning_effort ?? "default"}; retrying once with ${retry.strategy}.`,
     )
     const retryChat = await createViaChatCompletions(retry.payload, headers)
     if ("choices" in retryChat)

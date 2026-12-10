@@ -778,10 +778,14 @@ class StreamAdapter {
   }
 
   isRetryableZeroOutputError(): boolean {
-    return (
-      (this.finish === "error" || this.finish === null)
-      && this.output.every((item) => item.type === "reasoning")
+    const isZeroOutputFinish =
+      this.finish === "error" || this.finish === "stop" || this.finish === null
+    if (!isZeroOutputFinish) return false
+    const hasTools = this.output.some(
+      (item) =>
+        item.type === "function_call" || item.type === "custom_tool_call",
     )
+    return !hasTools && !hasVisibleGeminiText(this.output)
   }
 
   resetAttempt(): Array<ResponsesStreamItem> {
