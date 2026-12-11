@@ -22,7 +22,6 @@ import type {
 import type { GeminiOutputReasoning } from "./gemini-reasoning"
 import type { ToolIdentity } from "./gemini-tools"
 
-import { createViaChatCompletions } from "./create-chat-completions"
 import {
   adaptPlaintextAgentContent,
   stripConsumedAgentEncryption,
@@ -38,6 +37,7 @@ import {
 } from "./gemini-reasoning"
 import {
   buildStreamRetry,
+  createGeminiChatWithModelRetry,
   isZeroOutputErrorResponse,
   retryNonStreamingAtLowerEffort,
   streamWithZeroOutputRetry,
@@ -813,7 +813,7 @@ export async function createGeminiResponses(
     expectJson,
     includeReasoning: payload.reasoning?.summary !== "none",
   }
-  const chat = await createViaChatCompletions(request, headers)
+  const chat = await createGeminiChatWithModelRetry(request, headers)
   if ("choices" in chat) {
     if (isZeroOutputErrorResponse(chat)) {
       const retryChat = await retryNonStreamingAtLowerEffort(request, headers)

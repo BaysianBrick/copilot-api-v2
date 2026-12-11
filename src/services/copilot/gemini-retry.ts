@@ -1,5 +1,8 @@
 import consola from "consola"
 
+import { HTTPError } from "~/lib/error"
+import { state } from "~/lib/state"
+
 import type {
   ChatCompletionResponse,
   ChatCompletionsPayload,
@@ -8,10 +11,59 @@ import type { ResponsesStreamItem } from "./create-responses"
 
 import { createViaChatCompletions } from "./create-chat-completions"
 
+const TRANSIENT_MODEL_RETRY_DELAY_MS = 2500
 const CONTINUATION_USER_MESSAGE = {
   role: "user" as const,
   content:
     "Continue from the tool results above and provide your next action or final response.",
+}
+
+async function isTransientModelNotSupportedError(
+  error: unknown,
+  model: string,
+): Promise<boolean> {
+  if (!(error instanceof HTTPError) || error.response.status !== 400) {
+    return false
+  }
+  if (
+    state.models
+    && !state.models.data.some((advertised) => advertised.id === model)
+  ) {
+    return false
+  }
+  try {
+    const text = await error.response.clone().text()
+    const parsed = JSON.parse(text) as {
+      error?: { code?: unknown; message?: unknown }
+    }
+    return (
+      parsed.error?.code === "model_not_supported"
+      || parsed.error?.message === "The requested model is not supported."
+    )
+  } catch {
+    return false
+  }
+}
+
+export async function createGeminiChatWithModelRetry(
+  request: ChatCompletionsPayload,
+  headers?: Record<string, string>,
+  delayMs = TRANSIENT_MODEL_RETRY_DELAY_MS,
+) {
+  try {
+    return await createViaChatCompletions(request, headers)
+  } catch (error) {
+    if (!(await isTransientModelNotSupportedError(error, request.model))) {
+      throw error
+    }
+    consola.warn(
+      `Gemini ${request.model} received transient 400 model_not_supported; retrying once after ${delayMs}ms.`,
+    )
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+    }
+    return await createViaChatCompletions(request, headers)
+  }
 }
 
 export function nextLowerEffort(

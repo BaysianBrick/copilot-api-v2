@@ -9,6 +9,7 @@ import {
   geminiChatToResponse,
   responsesToGeminiChat,
 } from "~/services/copilot/gemini-responses"
+import { createGeminiChatWithModelRetry } from "~/services/copilot/gemini-retry"
 import { trimHistoricalImagesToBudget } from "~/services/copilot/gemini-tool-images"
 
 const model = "gemini-4-neon"
@@ -19,6 +20,18 @@ const sseResponse = (items: Array<unknown>) =>
       .join("")
       .concat("data: [DONE]\n\n"),
     { headers: { "content-type": "text/event-stream" } },
+  )
+const modelNotSupportedResponse = () =>
+  Response.json(
+    {
+      error: {
+        message: "The requested model is not supported.",
+        type: "invalid_request_error",
+        code: "model_not_supported",
+        param: "model",
+      },
+    },
+    { status: 400 },
   )
 const chat = (): ChatCompletionResponse => ({
   id: "chat_1",
@@ -440,6 +453,65 @@ describe("Gemini empty finish_reason=stop recovery", () => {
     } finally {
       fetchMock.mockRestore()
       Object.assign(state, { copilotToken: savedToken })
+    }
+  })
+})
+
+describe("Gemini transient model_not_supported retry", () => {
+  test("retries once after short backoff on transient 400 model_not_supported and does not retry unrelated 400s", async () => {
+    const savedToken = state.copilotToken
+    const savedModels = state.models
+    state.copilotToken = "fixture-token"
+    state.models = undefined
+    const fetchMock = spyOn(globalThis, "fetch")
+    fetchMock.mockClear()
+    try {
+      fetchMock
+        .mockResolvedValueOnce(modelNotSupportedResponse())
+        .mockResolvedValueOnce(Response.json(chat()))
+      const recovered = await createGeminiChatWithModelRetry(
+        {
+          model,
+          stream: false,
+          messages: [{ role: "user", content: "hi" }],
+        },
+        undefined,
+        5,
+      )
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect("choices" in recovered).toBe(true)
+
+      fetchMock.mockClear()
+      fetchMock.mockResolvedValueOnce(
+        Response.json(
+          {
+            error: {
+              message: "invalid request body",
+              code: "invalid_request_body",
+            },
+          },
+          { status: 400 },
+        ),
+      )
+      let caught = false
+      try {
+        await createGeminiChatWithModelRetry(
+          {
+            model,
+            stream: false,
+            messages: [{ role: "user", content: "hi" }],
+          },
+          undefined,
+          5,
+        )
+      } catch {
+        caught = true
+      }
+      expect(caught).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    } finally {
+      fetchMock.mockRestore()
+      Object.assign(state, { copilotToken: savedToken, models: savedModels })
     }
   })
 })
