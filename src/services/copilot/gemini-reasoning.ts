@@ -3,10 +3,16 @@ import { randomUUID } from "node:crypto"
 
 import { HTTPError } from "~/lib/error"
 
+import type { Message } from "./create-chat-completions"
+import type { ResponsesOutputMessage } from "./create-responses"
 import type {
   ResponsesOutputReasoning,
   ResponsesStreamItem,
 } from "./create-responses"
+
+import { unwrapJsonCodeFence } from "./gemini-text-format"
+
+export const GEMINI_OPAQUE_PREFIX = "gemini_opaque:"
 
 export interface SummaryTextPart {
   type: "summary_text"
@@ -22,16 +28,99 @@ export type GeminiOutputReasoning = ResponsesOutputReasoning & {
   status?: string
 }
 
+export function encodeGeminiReasoningOpaque(opaque: string): string {
+  return `${GEMINI_OPAQUE_PREFIX}${opaque}`
+}
+
+export function decodeGeminiReasoningOpaque(
+  encrypted: unknown,
+): string | undefined {
+  if (
+    typeof encrypted !== "string"
+    || !encrypted.startsWith(GEMINI_OPAQUE_PREFIX)
+  ) {
+    return undefined
+  }
+  const raw = encrypted.slice(GEMINI_OPAQUE_PREFIX.length)
+  return raw.length > 0 ? raw : undefined
+}
+
 export function createReasoningOutputItem(
   text: string,
   status = "completed",
+  opaque?: string | null,
 ): GeminiOutputReasoning {
   return {
     type: "reasoning",
     id: `rs_${randomUUID()}`,
     status,
-    summary: [{ type: "summary_text", text }],
+    summary: text || !opaque ? [{ type: "summary_text", text }] : [],
+    ...(opaque && { encrypted_content: encodeGeminiReasoningOpaque(opaque) }),
   }
+}
+
+export function attachReasoningOpaqueToOutput(
+  context: {
+    output: Array<{
+      type: string
+      id?: string
+      status?: string
+      summary?: Array<unknown>
+      encrypted_content?: string
+    }>
+    closed: Set<number>
+    buildEvent: EventBuilder
+  },
+  opaque: string,
+  status = "completed",
+): Array<ResponsesStreamItem> {
+  const { output, closed, buildEvent } = context
+  const encoded = encodeGeminiReasoningOpaque(opaque)
+  const openIndex = output.findIndex(
+    (item, idx) => item.type === "reasoning" && !closed.has(idx),
+  )
+  if (openIndex !== -1) {
+    output[openIndex].encrypted_content = encoded
+    return []
+  }
+  const item = createReasoningOutputItem("", status, opaque)
+  const index = output.length
+  output.push(item)
+  closed.add(index)
+  return [
+    buildEvent("response.output_item.added", {
+      output_index: index,
+      item: { ...item, status: "in_progress" },
+    }),
+    buildEvent("response.output_item.done", {
+      output_index: index,
+      item_id: item.id,
+      item,
+    }),
+  ]
+}
+
+export function buildNonStreamingReasoningItem(
+  message: {
+    reasoning_text?: string | null
+    reasoning_opaque?: string | null
+  },
+  includeReasoning: boolean,
+): GeminiOutputReasoning | null {
+  const opaque = message.reasoning_opaque ?? undefined
+  const reasoningText = includeReasoning ? (message.reasoning_text ?? "") : ""
+  if (!reasoningText && !opaque) return null
+  return createReasoningOutputItem(reasoningText, "completed", opaque)
+}
+
+export function attachReasoningOpaqueToLastAssistant(
+  messages: Array<Message>,
+  opaque: string,
+): boolean {
+  const last = messages.at(-1)
+  if (last?.role !== "assistant") return false
+  last.reasoning_opaque = opaque
+  return true
 }
 
 export function normalizeGeminiUsage(
@@ -204,12 +293,14 @@ function invalid(message: string): never {
  */
 export function validateReasoningHistoryItem(
   item: Record<string, unknown>,
-): void {
-  if (item.encrypted_content)
+): string | undefined {
+  const geminiOpaque = decodeGeminiReasoningOpaque(item.encrypted_content)
+  if (item.encrypted_content && !geminiOpaque) {
     consola.warn(
       "Gemini history omits non-portable encrypted reasoning; conversation messages and tool history are preserved.",
     )
-  if (item.summary === undefined) return
+  }
+  if (item.summary === undefined) return geminiOpaque
   if (!Array.isArray(item.summary)) invalid("Invalid reasoning summary.")
   for (const part of item.summary) {
     if (!isRecord(part) || part.type !== "summary_text")
@@ -217,4 +308,92 @@ export function validateReasoningHistoryItem(
     if (typeof part.text !== "string")
       invalid("Expected a string for reasoning summary.")
   }
+  return geminiOpaque
+}
+export function closeMessageItem(
+  context: {
+    state: { index: number | undefined }
+    output: Array<{ type: string; id?: string; status?: string }>
+    closed: Set<number>
+    expectJson: boolean
+    buildEvent: EventBuilder
+  },
+  status = "completed",
+): Array<ResponsesStreamItem> {
+  const index = context.state.index
+  if (index === undefined || context.closed.has(index)) return []
+  const item = context.output[index]
+  if (item.type !== "message") return []
+  const msg = item as ResponsesOutputMessage
+  const first = msg.content[0] as { type: string; text?: string } | undefined
+  if (context.expectJson && typeof first?.text === "string") {
+    first.text = unwrapJsonCodeFence(first.text)
+  }
+  item.status = status
+  context.closed.add(index)
+  context.state.index = undefined
+  const fields = { output_index: index, item_id: msg.id }
+  return [
+    context.buildEvent("response.output_text.done", {
+      ...fields,
+      content_index: 0,
+      text: msg.content[0].text,
+    }),
+    context.buildEvent("response.content_part.done", {
+      ...fields,
+      content_index: 0,
+      part: msg.content[0],
+    }),
+    context.buildEvent("response.output_item.done", { ...fields, item: msg }),
+  ]
+}
+
+export function appendMessageDelta(
+  context: {
+    state: { index: number | undefined }
+    output: Array<{ type: string; id?: string; status?: string }>
+    buildEvent: EventBuilder
+  },
+  delta: string,
+): Array<ResponsesStreamItem> {
+  const { state, output, buildEvent } = context
+  const events: Array<ResponsesStreamItem> = []
+  if (state.index === undefined) {
+    state.index = output.length
+    const item: ResponsesOutputMessage = {
+      type: "message",
+      id: `msg_${randomUUID()}`,
+      role: "assistant",
+      status: "in_progress",
+      content: [{ type: "output_text", text: "" }],
+    }
+    output.push(item)
+    const fields = {
+      output_index: state.index,
+      item_id: item.id,
+      content_index: 0,
+    }
+    events.push(
+      buildEvent("response.output_item.added", { ...fields, item }),
+      buildEvent("response.content_part.added", {
+        ...fields,
+        part: { type: "output_text", text: "", annotations: [] },
+      }),
+    )
+  }
+  const item = output[state.index]
+  if (item.type !== "message") {
+    throw new Error("Invalid Gemini message state.")
+  }
+  const msg = item as ResponsesOutputMessage
+  msg.content[0].text = (msg.content[0].text ?? "") + delta
+  events.push(
+    buildEvent("response.output_text.delta", {
+      output_index: state.index,
+      item_id: msg.id,
+      content_index: 0,
+      delta,
+    }),
+  )
+  return events
 }

@@ -9,6 +9,7 @@ import {
 import { HTTPError } from "~/lib/error"
 import { state } from "~/lib/state"
 
+import { GEMINI_OPAQUE_PREFIX } from "./gemini-reasoning"
 import { createGeminiResponses } from "./gemini-responses"
 
 // Minimal client for GitHub Copilot's `/responses` endpoint (the OpenAI
@@ -202,9 +203,11 @@ export function adaptResponsesPayloadForCopilot(
   payload: ResponsesPayload,
 ): NormalizedResponsesPayload {
   const normalizedPayload = normalizeResponsesInput(payload)
-  const plaintextCompatibleInput = adaptPlaintextAgentContent(
+  const crossModelCleanInput = stripForeignGeminiOpaqueReasoning(
     normalizedPayload.input,
   )
+  const plaintextCompatibleInput =
+    adaptPlaintextAgentContent(crossModelCleanInput)
   const [input, changed] = adaptNestedValue(plaintextCompatibleInput)
   if (changed) {
     return { ...normalizedPayload, input: input as Array<ResponsesInputItem> }
@@ -212,6 +215,26 @@ export function adaptResponsesPayloadForCopilot(
   return plaintextCompatibleInput === normalizedPayload.input ?
       normalizedPayload
     : { ...normalizedPayload, input: plaintextCompatibleInput }
+}
+
+function stripForeignGeminiOpaqueReasoning(
+  input: Array<ResponsesInputItem>,
+): Array<ResponsesInputItem> {
+  let changed = false
+  const cleaned = input.map((item) => {
+    if (
+      item.type !== "reasoning"
+      || typeof item.encrypted_content !== "string"
+      || !item.encrypted_content.startsWith(GEMINI_OPAQUE_PREFIX)
+    ) {
+      return item
+    }
+    changed = true
+    const { encrypted_content: _omitted, ...rest } = item
+    return rest
+  })
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+  return changed ? cleaned : input
 }
 
 export function adaptPlaintextAgentContent(

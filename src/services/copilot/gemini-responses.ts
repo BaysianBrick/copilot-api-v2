@@ -27,9 +27,13 @@ import {
   stripConsumedAgentEncryption,
 } from "./create-responses"
 import {
+  appendMessageDelta,
   appendReasoningDelta,
+  attachReasoningOpaqueToLastAssistant,
+  attachReasoningOpaqueToOutput,
+  buildNonStreamingReasoningItem,
+  closeMessageItem,
   closeReasoningItem,
-  createReasoningOutputItem,
   finalizeReasoningEvents,
   hasVisibleGeminiText,
   normalizeGeminiUsage,
@@ -100,30 +104,36 @@ function messageContent(value: unknown): Array<ContentPart> {
   })
 }
 
-function appendInput(
-  item: unknown,
-  messages: Array<Message>,
-  tools: ToolAdapter,
-): void {
+interface InputState {
+  messages: Array<Message>
+  tools: ToolAdapter
+  pendingOpaque: string | undefined
+}
+
+function appendInput(item: unknown, state: InputState): void {
   if (!isRecord(item)) invalid("Invalid Responses input item.")
-  if (appendCodexNotification(item, messages)) return
+  if (appendCodexNotification(item, state.messages)) {
+    state.pendingOpaque = undefined
+    return
+  }
   switch (item.type) {
     case "additional_tools": {
-      tools.add(item.tools)
+      state.tools.add(item.tools)
       break
     }
     case "namespace": {
-      tools.add([item])
+      state.tools.add([item])
       break
     }
     case "function_call":
     case "custom_tool_call": {
-      appendToolCall(item, messages, tools)
+      appendToolCall(item, state)
       break
     }
     case "function_call_output":
     case "custom_tool_call_output": {
-      messages.push({
+      state.pendingOpaque = undefined
+      state.messages.push({
         role: "tool",
         tool_call_id: text(item.call_id, "call_id"),
         content: toolOutputContent(item.output),
@@ -131,13 +141,18 @@ function appendInput(
       break
     }
     case "reasoning": {
-      validateReasoningHistoryItem(item)
+      const opaque = validateReasoningHistoryItem(item)
+      if (
+        opaque
+        && !attachReasoningOpaqueToLastAssistant(state.messages, opaque)
+      ) {
+        state.pendingOpaque = opaque
+      }
       break
     }
     case undefined:
     case "message": {
-      const inConversation = messages.some((msg) => msg.role !== "system")
-      appendInputMessage(item, messages, inConversation)
+      appendInputMessage(item, state)
       break
     }
     default: {
@@ -148,8 +163,7 @@ function appendInput(
 
 function appendToolCall(
   item: Record<string, unknown>,
-  messages: Array<Message>,
-  tools: ToolAdapter,
+  state: InputState,
 ): void {
   const name = text(item.name, "function name")
   const qualified =
@@ -158,17 +172,28 @@ function appendToolCall(
     id: text(item.call_id, "call_id"),
     type: "function" as const,
     function: {
-      name: tools.resolveWireName(qualified),
+      name: state.tools.resolveWireName(qualified),
       arguments:
         item.type === "custom_tool_call" ?
           JSON.stringify({ input: text(item.input, "custom input") })
         : text(item.arguments, "arguments"),
     },
   }
-  const last = messages.at(-1)
-  if (last?.role === "assistant")
+  const last = state.messages.at(-1)
+  if (last?.role === "assistant") {
     last.tool_calls = [...(last.tool_calls ?? []), call]
-  else messages.push({ role: "assistant", content: null, tool_calls: [call] })
+    if (state.pendingOpaque && !last.reasoning_opaque) {
+      last.reasoning_opaque = state.pendingOpaque
+    }
+  } else {
+    state.messages.push({
+      role: "assistant",
+      content: null,
+      tool_calls: [call],
+      ...(state.pendingOpaque && { reasoning_opaque: state.pendingOpaque }),
+    })
+  }
+  state.pendingOpaque = undefined
 }
 
 function toolOutputContent(value: unknown): string | Array<ContentPart> {
@@ -235,9 +260,10 @@ function appendAgentMessage(
 
 function appendInputMessage(
   item: Record<string, unknown>,
-  messages: Array<Message>,
-  inConversation: boolean,
+  state: InputState,
 ): void {
+  const { messages } = state
+  const inConversation = messages.some((msg) => msg.role !== "system")
   const role = item.role
   if (
     role !== "user"
@@ -251,13 +277,17 @@ function appendInputMessage(
   const isMidConvSystem =
     (role === "developer" || role === "system") && inConversation
   if (isMidConvSystem && appendTextToLastToolMessage(messages, content)) {
+    state.pendingOpaque = undefined
     return
   }
   let mappedRole: "user" | "assistant" | "system" =
     role === "developer" ? "system" : role
   if (isMidConvSystem) mappedRole = "user"
+  const opaque = mappedRole === "assistant" ? state.pendingOpaque : undefined
+  state.pendingOpaque = undefined
   messages.push({
     role: mappedRole,
+    ...(opaque && { reasoning_opaque: opaque }),
     // Copilot's Gemini backend silently ignores assistant text-part arrays.
     // Keep assistant answers as strings so previous turns remain visible.
     content:
@@ -296,7 +326,8 @@ export function responsesToGeminiChat(payload: ResponsesPayload) {
   const compatibleInput = stripConsumedAgentEncryption(
     adaptPlaintextAgentContent(input as Array<ResponsesInputItem>),
   )
-  for (const item of compatibleInput) appendInput(item, messages, tools)
+  const inputState: InputState = { messages, tools, pendingOpaque: undefined }
+  for (const item of compatibleInput) appendInput(item, inputState)
   // Historical additional_tools may redeclare or update a tool. The current
   // request's tools are authoritative over those older declarations.
   tools.add(raw.tools)
@@ -408,9 +439,11 @@ export function geminiChatToResponse(
     throw new Error("Gemini returned no completion choice.")
   const choice = chat.choices[0]
   const output: Array<OutputItem> = []
-  if (includeReasoning && choice.message.reasoning_text) {
-    output.push(createReasoningOutputItem(choice.message.reasoning_text))
-  }
+  const reasoningItem = buildNonStreamingReasoningItem(
+    choice.message,
+    includeReasoning,
+  )
+  if (reasoningItem) output.push(reasoningItem)
   if (choice.message.content) {
     const normalizedText =
       expectJson ?
@@ -454,11 +487,12 @@ export function geminiChatToResponse(
 class StreamAdapter {
   private sequence = 0
   private reasoningState: { index: number | undefined } = { index: undefined }
-  private messageIndex: number | undefined
+  private messageState: { index: number | undefined } = { index: undefined }
   private calls = new Map<number, number>()
   private customCalls = new Set<number>()
   private closedItems = new Set<number>()
   private output: Array<OutputItem> = []
+  private reasoningOpaque: string | undefined
   private finish: string | null = null
   private tokens: Tokens
   private base: Pick<ResponsesResult, "id" | "model" | "created_at">
@@ -517,6 +551,9 @@ class StreamAdapter {
     if (chunk.choices.length === 0) return []
     const choice = chunk.choices[0]
     if (choice.finish_reason) this.finish = choice.finish_reason
+    if (choice.delta.reasoning_opaque) {
+      this.reasoningOpaque = choice.delta.reasoning_opaque
+    }
     const events: Array<ResponsesStreamItem> = []
     if (this.includeReasoning && choice.delta.reasoning_text) {
       events.push(
@@ -557,70 +594,27 @@ class StreamAdapter {
   }
 
   private closeMessage(status = "completed"): Array<ResponsesStreamItem> {
-    const index = this.messageIndex
-    if (index === undefined || this.closedItems.has(index)) return []
-    const item = this.output[index]
-    if (item.type !== "message") return []
-    if (this.expectJson && typeof item.content[0]?.text === "string") {
-      item.content[0].text = unwrapJsonCodeFence(item.content[0].text)
-    }
-    item.status = status
-    this.closedItems.add(index)
-    this.messageIndex = undefined
-    const fields = { output_index: index, item_id: item.id }
-    return [
-      this.event("response.output_text.done", {
-        ...fields,
-        content_index: 0,
-        text: item.content[0].text,
-      }),
-      this.event("response.content_part.done", {
-        ...fields,
-        content_index: 0,
-        part: item.content[0],
-      }),
-      this.event("response.output_item.done", { ...fields, item }),
-    ]
+    return closeMessageItem(
+      {
+        state: this.messageState,
+        output: this.output,
+        closed: this.closedItems,
+        expectJson: this.expectJson,
+        buildEvent: (type, fields) => this.event(type, fields),
+      },
+      status,
+    )
   }
 
   private message(delta: string): Array<ResponsesStreamItem> {
-    const events: Array<ResponsesStreamItem> = []
-    if (this.messageIndex === undefined) {
-      this.messageIndex = this.output.length
-      const item: ResponsesOutputMessage = {
-        type: "message",
-        id: `msg_${randomUUID()}`,
-        role: "assistant",
-        status: "in_progress",
-        content: [{ type: "output_text", text: "" }],
-      }
-      this.output.push(item)
-      const fields = {
-        output_index: this.messageIndex,
-        item_id: item.id,
-        content_index: 0,
-      }
-      events.push(
-        this.event("response.output_item.added", { ...fields, item }),
-        this.event("response.content_part.added", {
-          ...fields,
-          part: { type: "output_text", text: "", annotations: [] },
-        }),
-      )
-    }
-    const item = this.output[this.messageIndex]
-    if (item.type !== "message")
-      throw new Error("Invalid Gemini message state.")
-    item.content[0].text = (item.content[0].text ?? "") + delta
-    events.push(
-      this.event("response.output_text.delta", {
-        output_index: this.messageIndex,
-        item_id: item.id,
-        content_index: 0,
-        delta,
-      }),
+    return appendMessageDelta(
+      {
+        state: this.messageState,
+        output: this.output,
+        buildEvent: (type, fields) => this.event(type, fields),
+      },
+      delta,
     )
-    return events
   }
 
   private tool(call: ToolDelta): Array<ResponsesStreamItem> {
@@ -684,6 +678,19 @@ class StreamAdapter {
       tokens: this.tokens,
     })
     const events: Array<ResponsesStreamItem> = []
+    if (this.reasoningOpaque) {
+      events.push(
+        ...attachReasoningOpaqueToOutput(
+          {
+            output: this.output,
+            closed: this.closedItems,
+            buildEvent: (type, evFields) => this.event(type, evFields),
+          },
+          this.reasoningOpaque,
+          response.status === "incomplete" ? "incomplete" : "completed",
+        ),
+      )
+    }
     for (const [index, original] of this.output.entries()) {
       if (this.closedItems.has(index)) continue
       const item =
@@ -790,6 +797,7 @@ class StreamAdapter {
 
   resetAttempt(): Array<ResponsesStreamItem> {
     const closed = [...this.closeReasoning(), ...this.closeMessage()]
+    this.reasoningOpaque = undefined
     this.finish = null
     this.tokens = undefined
     return closed

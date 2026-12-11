@@ -4,6 +4,8 @@ import type { ChatCompletionResponse } from "~/services/copilot/create-chat-comp
 import type { ResponsesPayload } from "~/services/copilot/create-responses"
 
 import { state } from "~/lib/state"
+import { adaptResponsesPayloadForCopilot } from "~/services/copilot/create-responses"
+import { encodeGeminiReasoningOpaque } from "~/services/copilot/gemini-reasoning"
 import {
   createGeminiResponses,
   geminiChatToResponse,
@@ -512,6 +514,124 @@ describe("Gemini transient model_not_supported retry", () => {
     } finally {
       fetchMock.mockRestore()
       Object.assign(state, { copilotToken: savedToken, models: savedModels })
+    }
+  })
+})
+
+describe("Gemini reasoning_opaque thought signature roundtrip", () => {
+  test("persists delta.reasoning_opaque in reasoning.encrypted_content and replays it on the assistant turn", async () => {
+    const savedToken = state.copilotToken
+    state.copilotToken = "fixture-token"
+    const fetchMock = spyOn(globalThis, "fetch")
+    fetchMock.mockClear()
+    try {
+      fetchMock.mockResolvedValueOnce(
+        sseResponse([
+          {
+            choices: [
+              {
+                index: 0,
+                delta: { reasoning_text: "Checking tool." },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_sig",
+                      type: "function",
+                      function: { name: "lookup", arguments: '{"k":"v"}' },
+                    },
+                  ],
+                  reasoning_opaque: "SIG_TOKEN_ABC123",
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+          },
+        ]),
+      )
+      const stream = (await createGeminiResponses({
+        model,
+        stream: true,
+        input: "Look up k.",
+        tools: [
+          {
+            type: "function",
+            name: "lookup",
+            parameters: {
+              type: "object",
+              properties: { k: { type: "string" } },
+            },
+          },
+        ],
+      })) as AsyncIterable<{ data?: string }>
+      const events: Array<Record<string, unknown>> = []
+      for await (const event of stream) {
+        events.push(JSON.parse(event.data ?? "{}") as Record<string, unknown>)
+      }
+      const completed = events.find((e) => e.type === "response.completed")
+      const output = (
+        completed?.response as {
+          output?: Array<{ type: string; encrypted_content?: string }>
+        }
+      ).output
+      expect(
+        output?.some(
+          (item) => item.encrypted_content === "gemini_opaque:SIG_TOKEN_ABC123",
+        ),
+      ).toBe(true)
+
+      // Replaying that response output on the next Gemini turn attaches reasoning_opaque to the assistant message
+      const replayed = responsesToGeminiChat({
+        model,
+        input: [
+          { role: "user", content: "Look up k." },
+          ...(output as unknown as Array<Record<string, unknown>>),
+          { type: "function_call_output", call_id: "call_sig", output: "val" },
+        ] as unknown as ResponsesPayload["input"],
+        tools: [
+          {
+            type: "function",
+            name: "lookup",
+            parameters: {
+              type: "object",
+              properties: { k: { type: "string" } },
+            },
+          },
+        ],
+      })
+      expect(replayed.request.messages[1]).toMatchObject({
+        role: "assistant",
+        reasoning_opaque: "SIG_TOKEN_ABC123",
+      })
+
+      // Switching to GPT strips foreign gemini_opaque encrypted_content safely
+      const gptPayload = adaptResponsesPayloadForCopilot({
+        model: "gpt-6.1-sol",
+        input: [
+          {
+            type: "reasoning",
+            encrypted_content: encodeGeminiReasoningOpaque("SIG_TOKEN_ABC123"),
+            summary: [{ type: "summary_text", text: "Checking tool." }],
+          },
+          { role: "user", content: "Continue on GPT." },
+        ],
+      })
+      expect(JSON.stringify(gptPayload)).not.toContain("gemini_opaque:")
+      expect(JSON.stringify(gptPayload)).toContain("Checking tool.")
+    } finally {
+      fetchMock.mockRestore()
+      Object.assign(state, { copilotToken: savedToken })
     }
   })
 })

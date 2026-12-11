@@ -257,6 +257,7 @@ export interface ChatCompletionChunk {
 interface Delta {
   content?: string | null
   reasoning_text?: string | null
+  reasoning_opaque?: string | null
   role?: "user" | "assistant" | "system" | "tool"
   tool_calls?: Array<{
     index: number
@@ -303,6 +304,7 @@ interface ResponseMessage {
   role: "assistant"
   content: string | null
   reasoning_text?: string | null
+  reasoning_opaque?: string | null
   tool_calls?: Array<ToolCall>
 }
 
@@ -358,6 +360,7 @@ export interface Message {
   content: string | Array<ContentPart> | null
 
   name?: string
+  reasoning_opaque?: string
   tool_calls?: Array<ToolCall>
   tool_call_id?: string
 }
