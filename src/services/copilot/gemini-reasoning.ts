@@ -243,8 +243,8 @@ export function finalizeReasoningEvents(
 
 export function closeReasoningItem(
   context: {
-    state: { index: number | undefined }
-    output: Array<{ type: string; status?: string }>
+    state: { index: number | undefined; opaque?: string }
+    output: Array<{ type: string; status?: string; encrypted_content?: string }>
     closed: Set<number>
     buildEvent: EventBuilder
   },
@@ -254,6 +254,10 @@ export function closeReasoningItem(
   if (index === undefined || context.closed.has(index)) return []
   const item = context.output[index]
   if (item.type !== "reasoning") return []
+  if (context.state.opaque) {
+    item.encrypted_content = encodeGeminiReasoningOpaque(context.state.opaque)
+    context.state.opaque = undefined
+  }
   item.status = status
   context.closed.add(index)
   context.state.index = undefined

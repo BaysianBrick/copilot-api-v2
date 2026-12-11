@@ -57,4 +57,22 @@ describe("token counting", () => {
 
     expect(count.input).toBeLessThan(200)
   })
+
+  test("does not BPE-encode opaque Gemini reasoning signatures", async () => {
+    const largeOpaque = "B".repeat(200_000)
+    const payload: ChatCompletionsPayload = {
+      model: model.id,
+      messages: [
+        {
+          role: "assistant",
+          content: "done",
+          reasoning_opaque: largeOpaque,
+        },
+      ],
+    }
+
+    const count = await getTokenCount(payload, model)
+
+    expect(count.input).toBeLessThan(100)
+  })
 })

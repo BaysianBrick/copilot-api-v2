@@ -582,14 +582,21 @@ describe("Gemini reasoning_opaque thought signature roundtrip", () => {
       const completed = events.find((e) => e.type === "response.completed")
       const output = (
         completed?.response as {
-          output?: Array<{ type: string; encrypted_content?: string }>
+          output?: Array<{
+            type: string
+            summary?: Array<{ type: string; text: string }>
+            encrypted_content?: string
+          }>
         }
       ).output
-      expect(
-        output?.some(
-          (item) => item.encrypted_content === "gemini_opaque:SIG_TOKEN_ABC123",
-        ),
-      ).toBe(true)
+      const reasoningItems =
+        output?.filter((item) => item.type === "reasoning") ?? []
+      expect(reasoningItems).toHaveLength(1)
+      expect(reasoningItems[0]).toMatchObject({
+        type: "reasoning",
+        summary: [{ type: "summary_text", text: "Checking tool." }],
+        encrypted_content: "gemini_opaque:SIG_TOKEN_ABC123",
+      })
 
       // Replaying that response output on the next Gemini turn attaches reasoning_opaque to the assistant message
       const replayed = responsesToGeminiChat({
@@ -629,6 +636,69 @@ describe("Gemini reasoning_opaque thought signature roundtrip", () => {
       })
       expect(JSON.stringify(gptPayload)).not.toContain("gemini_opaque:")
       expect(JSON.stringify(gptPayload)).toContain("Checking tool.")
+    } finally {
+      fetchMock.mockRestore()
+      Object.assign(state, { copilotToken: savedToken })
+    }
+  })
+
+  test("still emits reasoning_opaque when it arrives on a trailing chunk after content", async () => {
+    const savedToken = state.copilotToken
+    state.copilotToken = "fixture-token"
+    const fetchMock = spyOn(globalThis, "fetch")
+    fetchMock.mockClear()
+    try {
+      fetchMock.mockResolvedValueOnce(
+        sseResponse([
+          {
+            choices: [
+              {
+                index: 0,
+                delta: { reasoning_text: "Thinking." },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            choices: [
+              {
+                index: 0,
+                delta: { content: "Answer." },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            choices: [
+              {
+                index: 0,
+                delta: { reasoning_opaque: "LATE_SIG_999" },
+                finish_reason: "stop",
+              },
+            ],
+          },
+        ]),
+      )
+      const stream = (await createGeminiResponses({
+        model,
+        stream: true,
+        input: "Question.",
+      })) as AsyncIterable<{ data?: string }>
+      const events: Array<Record<string, unknown>> = []
+      for await (const event of stream) {
+        events.push(JSON.parse(event.data ?? "{}") as Record<string, unknown>)
+      }
+      const completed = events.find((e) => e.type === "response.completed")
+      const output = (
+        completed?.response as {
+          output?: Array<{ type: string; encrypted_content?: string }>
+        }
+      ).output
+      expect(
+        output?.some(
+          (item) => item.encrypted_content === "gemini_opaque:LATE_SIG_999",
+        ),
+      ).toBe(true)
     } finally {
       fetchMock.mockRestore()
       Object.assign(state, { copilotToken: savedToken })

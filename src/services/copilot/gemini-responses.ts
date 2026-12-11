@@ -486,13 +486,14 @@ export function geminiChatToResponse(
 
 class StreamAdapter {
   private sequence = 0
-  private reasoningState: { index: number | undefined } = { index: undefined }
+  private reasoningState: { index: number | undefined; opaque?: string } = {
+    index: undefined,
+  }
   private messageState: { index: number | undefined } = { index: undefined }
   private calls = new Map<number, number>()
   private customCalls = new Set<number>()
   private closedItems = new Set<number>()
   private output: Array<OutputItem> = []
-  private reasoningOpaque: string | undefined
   private finish: string | null = null
   private tokens: Tokens
   private base: Pick<ResponsesResult, "id" | "model" | "created_at">
@@ -552,7 +553,7 @@ class StreamAdapter {
     const choice = chunk.choices[0]
     if (choice.finish_reason) this.finish = choice.finish_reason
     if (choice.delta.reasoning_opaque) {
-      this.reasoningOpaque = choice.delta.reasoning_opaque
+      this.reasoningState.opaque = choice.delta.reasoning_opaque
     }
     const events: Array<ResponsesStreamItem> = []
     if (this.includeReasoning && choice.delta.reasoning_text) {
@@ -678,7 +679,7 @@ class StreamAdapter {
       tokens: this.tokens,
     })
     const events: Array<ResponsesStreamItem> = []
-    if (this.reasoningOpaque) {
+    if (this.reasoningState.opaque) {
       events.push(
         ...attachReasoningOpaqueToOutput(
           {
@@ -686,7 +687,7 @@ class StreamAdapter {
             closed: this.closedItems,
             buildEvent: (type, evFields) => this.event(type, evFields),
           },
-          this.reasoningOpaque,
+          this.reasoningState.opaque,
           response.status === "incomplete" ? "incomplete" : "completed",
         ),
       )
@@ -796,8 +797,8 @@ class StreamAdapter {
   }
 
   resetAttempt(): Array<ResponsesStreamItem> {
+    this.reasoningState.opaque = undefined
     const closed = [...this.closeReasoning(), ...this.closeMessage()]
-    this.reasoningOpaque = undefined
     this.finish = null
     this.tokens = undefined
     return closed
